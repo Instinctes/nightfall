@@ -879,7 +879,11 @@ impl App {
                             if still_fresh && node.can_adopt_checkpoint_snapshot() {
                                 set(FastStart::Checking {
                                     done: 0,
-                                    total: manifest.checkpoint.as_ref().map(|c| c.height).unwrap_or(0),
+                                    total: manifest
+                                        .checkpoint
+                                        .as_ref()
+                                        .map(|c| c.height)
+                                        .unwrap_or(0),
                                 });
 
                                 // Once adoption is attempted, do not fall back
