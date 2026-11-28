@@ -351,7 +351,12 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
 
     match req.method.as_str() {
         "status" => {
-            let g = state.lock().unwrap();
+            let mut g = state.lock().unwrap();
+            // Peers connected now or in the last 30 minutes; see
+            // `NodeInner::recent_peer_versions`.
+            let now = nightfall_storage::now_unix();
+            let peer_versions = g.recent_peer_versions(now);
+            let reachable_nodes = g.reachable_node_count(now);
             let loading = g.loading;
             let chain = &g.chain;
             let supply_ok = !loading && chain.verify_supply().is_ok();
@@ -370,15 +375,6 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
             } else {
                 chain.tip_height().map(|h| h.0).unwrap_or(0)
             };
-            // What the rest of the network is running, counted by version.
-            // During an incident this is the first thing worth knowing, and it
-            // used to be unanswerable from anywhere: the handshake carried an
-            // agent string that the node received and discarded.
-            let mut peer_versions: std::collections::BTreeMap<&str, usize> =
-                std::collections::BTreeMap::new();
-            for agent in g.peer_agents.values() {
-                *peer_versions.entry(agent.as_str()).or_insert(0) += 1;
-            }
             // Keep the historical counters outside the large JSON macro so
             // expanding status stays below the compiler's recursion limit.
             let counts_known = !g.store.checkpoint_counts_unknown();
@@ -452,6 +448,7 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
                 "pruned": chain.is_pruned(),
                 "prune_height": chain.first_height,
             });
+            status["reachable_nodes"] = json!(reachable_nodes);
             status["kernels"] = json!(kernels);
             status["tx_count"] = json!(tx_count);
             ok(status, id)
