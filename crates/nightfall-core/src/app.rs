@@ -839,8 +839,8 @@ impl App {
         let access = self.wallet_scan_access.clone();
         let dir = self.datadir.join("chain-archive");
 
-        let wallet_is_fresh = self
-            .wallet
+        let wallet = self.wallet.clone();
+        let wallet_is_fresh = wallet
             .lock()
             .map(|w| w.checkpoint_fast_start_safe())
             .unwrap_or(false);
@@ -866,15 +866,33 @@ impl App {
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("wallet scan lock poisoned"))?;
 
-                            set(FastStart::Checking {
-                                done: 0,
-                                total: manifest.checkpoint.as_ref().map(|c| c.height).unwrap_or(0),
-                            });
+                            anyhow::ensure!(!cancel.load(Ordering::SeqCst), "download cancelled");
 
-                            // Invalid state must fail closed.
-                            let adopted = node.adopt_checkpoint_snapshot(&snapshot);
-                            bootstrap::discard(&dir);
-                            return adopted;
+                            // A download can take minutes. Recheck the wallet
+                            // while scan commits and UI mutations are excluded.
+                            // The node also rechecks its chain under its mutex.
+                            let still_fresh = wallet
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("wallet lock poisoned"))?
+                                .checkpoint_fast_start_safe();
+
+                            if still_fresh && node.can_adopt_checkpoint_snapshot() {
+                                set(FastStart::Checking {
+                                    done: 0,
+                                    total: manifest.checkpoint.as_ref().map(|c| c.height).unwrap_or(0),
+                                });
+
+                                // Once adoption is attempted, do not fall back
+                                // automatically: an interrupted commit may need recovery.
+                                let adopted = node.adopt_checkpoint_snapshot(&snapshot);
+                                bootstrap::discard(&dir);
+                                return adopted;
+                            }
+
+                            tracing::info!(
+                                "wallet or node advanced during snapshot download; archive fallback"
+                            );
+                            bootstrap::discard(&dir.join("checkpoint"));
                         }
 
                         Ok(None) => {}
