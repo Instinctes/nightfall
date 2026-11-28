@@ -53,46 +53,92 @@ OUT="$(cd "$OUT" && pwd -P)"
   exit 1
 }
 
-# Preserve the existing archive producer's lock and pruning checks.
-"$ROOT/scripts/make-chain-bootstrap.sh" \
-  --datadir "$DATADIR" \
-  --out "$OUT"
-
-DATE="$(date -u +%Y-%m-%d)"
-META="$DATADIR/chain-meta.json"
-
-HEIGHT="$(python3 - "$META" <<'PYMETA'
-import json
+# Do not overwrite assets from a previous publication attempt.
+python3 - "$OUT" <<'PYEMPTY'
+from pathlib import Path
 import sys
+if any(Path(sys.argv[1]).iterdir()):
+    raise SystemExit('Use a new, empty output directory')
+PYEMPTY
 
-with open(sys.argv[1], encoding='utf-8') as f:
-    value = json.load(f)
+WORK="$(mktemp -d "$OUT/.checkpoint-work.XXXXXX")"
+trap 'rm -rf -- "$WORK"' EXIT
+SOURCE="$WORK/source"
+PUBLISH="$WORK/publish"
+mkdir "$SOURCE" "$PUBLISH"
 
-if value.get('pruned') is True:
-    raise SystemExit('Pruned datadir is not eligible')
+# Capture the two chain files under the same advisory lock as the node.
+# Do not copy install-id, wallet files, or a recovery journal. The fresh
+# staging installation must independently validate the archived blocks.
+python3 - "$DATADIR" "$SOURCE" <<'PYCOPY'
+import fcntl
+import json
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
 
-if value.get('network') not in ('Mainnet', 'mainnet'):
+src, dst = map(Path, sys.argv[1:])
+flags = os.O_NOFOLLOW | os.O_NONBLOCK
+lock = os.open(src / '.nightfall-lock', os.O_RDWR | os.O_CREAT | flags, 0o600)
+try:
+    info = os.fstat(lock)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise SystemExit('Unsafe source lock')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for name in ('.recovery-journal.json', '.checkpoint-import-in-progress'):
+        if os.path.lexists(src / name):
+            raise SystemExit('Interrupted source recovery: ' + name)
+    for name in ('chain-meta.json', 'blocks.bin'):
+        fd = os.open(src / name, os.O_RDONLY | flags)
+        with os.fdopen(fd, 'rb') as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                raise SystemExit('Source must be a regular, independent copy: ' + name)
+            with (dst / name).open('xb') as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+                target.flush()
+                os.fsync(target.fileno())
+            after = os.fstat(source.fileno())
+            current = os.stat(src / name, follow_symlinks=False)
+            def identity(item):
+                return (item.st_dev, item.st_ino, item.st_size,
+                        item.st_mtime_ns, item.st_ctime_ns, item.st_nlink)
+            if identity(before) != identity(after) or identity(after) != identity(current):
+                raise SystemExit('Source changed during capture: ' + name)
+finally:
+    os.close(lock)
+
+meta = json.loads((dst / 'chain-meta.json').read_text(encoding='utf-8'))
+if meta.get('pruned') is not False or meta.get('first_height', 0) != 0:
+    raise SystemExit('A complete unpruned source is required')
+if meta.get('network') != 'mainnet':
     raise SystemExit('Only mainnet is eligible')
+# A fresh staging installation must never reuse the source validation id.
+meta['validated_by'] = ''
+(dst / 'chain-meta.json').write_text(json.dumps(meta), encoding='utf-8')
+PYCOPY
 
-print(value['block_count'])
-PYMETA
-)"
+"$ROOT/scripts/make-chain-bootstrap.sh" \
+  --datadir "$SOURCE" \
+  --out "$PUBLISH"
 
-ARCHIVE_MANIFEST="$OUT/nightfall-chain-${HEIGHT}-${DATE}.json"
-
-[[ -f "$ARCHIVE_MANIFEST" ]] || {
-  echo 'Expected archive manifest absent' >&2
+manifests=("$PUBLISH"/nightfall-chain-*.json)
+[[ ${#manifests[@]} -eq 1 && -f "${manifests[0]}" ]] || {
+  echo 'Expected exactly one archive manifest' >&2
   exit 1
 }
-
-TMP="$OUT/.nightfall-checkpoint-$$.bin"
-
-trap 'rm -f "$TMP"' EXIT
+ARCHIVE_MANIFEST="${manifests[0]}"
+ARCHIVE="${ARCHIVE_MANIFEST%.json}.bin"
+BASE="${ARCHIVE_MANIFEST%.json}"
+DATE="${BASE: -10}"
+TMP="$WORK/checkpoint.bin"
 
 REPORT="$(cd "$ROOT" && cargo run --locked --release \
   -p nightfall-node -- \
   --network mainnet \
-  --datadir "$DATADIR" \
+  --datadir "$SOURCE" \
   export-checkpoint-snapshot \
   --out "$TMP")"
 
@@ -107,7 +153,13 @@ PIN="$(printf '%s\n' "$REPORT" |
   exit 1
 }
 
-SNAP="$OUT/nightfall-checkpoint-${PIN}-${DATE}.bin"
+# Replaying the staged archive must not have repaired or changed the bytes
+# that will actually be published.
+cmp -s "$SOURCE/blocks.bin" "$ARCHIVE" || {
+  echo 'Validated source differs from the publication archive' >&2
+  exit 1
+}
+SNAP="$PUBLISH/nightfall-checkpoint-${PIN}-${DATE}.bin"
 
 [[ ! -e "$SNAP" ]] || {
   echo 'Refusing to overwrite an existing checkpoint' >&2
@@ -116,7 +168,7 @@ SNAP="$OUT/nightfall-checkpoint-${PIN}-${DATE}.bin"
 
 mv "$TMP" "$SNAP"
 
-python3 - "$ARCHIVE_MANIFEST" "$SNAP" "$OUT/bootstrap.json" "$PIN" <<'PYMAN'
+python3 - "$ARCHIVE_MANIFEST" "$SNAP" "$PUBLISH/bootstrap.json" "$PIN" <<'PYMAN'
 import hashlib
 import json
 import os
@@ -162,11 +214,19 @@ print('CHECKPOINT MANIFEST READY:', out)
 PYMAN
 
 (
-  cd "$OUT"
+  cd "$PUBLISH"
   shasum -a 256 \
     "$(basename "$SNAP")" \
     bootstrap.json \
     > "SHA256SUMS-checkpoint-${DATE}.txt"
 )
+
+# Publish the descriptor last. A failed generation never advertises a
+# checkpoint whose archive or checksum files are missing.
+for asset in "$PUBLISH"/*; do
+  [[ "$(basename "$asset")" == bootstrap.json ]] && continue
+  mv "$asset" "$OUT/"
+done
+mv "$PUBLISH/bootstrap.json" "$OUT/bootstrap.json"
 
 echo 'REVIEW REQUIRED: publish release assets and deploy bootstrap.json separately.'
