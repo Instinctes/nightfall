@@ -228,5 +228,135 @@ class FixtureAttestationFailClosed(unittest.TestCase):
                     mod.fingerprint(root)
 
 
+class CheckpointProducerPolicy(unittest.TestCase):
+    """Mock the Rust exporter; exercise the real shell publication policy."""
+
+    def setUp(self):
+        import json
+        import os
+        import shutil
+        import sys
+
+        if os.name != "posix":
+            self.skipTest("checkpoint producer uses POSIX advisory locks")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.repo = root / "repo"
+        scripts = self.repo / "scripts"
+        scripts.mkdir(parents=True)
+        for name in ("make-chain-bootstrap.sh", "make-checkpoint-bootstrap.sh"):
+            shutil.copyfile(Path(__file__).with_name(name), scripts / name)
+            (scripts / name).chmod(0o700)
+
+        self.source = root / "source"
+        self.source.mkdir()
+        (self.source / "blocks.bin").write_bytes(b"disposable mock archive")
+        (self.source / ".nightfall-lock").write_bytes(b"")
+        (self.source / "install-id").write_text("mock identity")
+        (self.source / "core.seed").write_text("mock wallet; not a real key")
+        (self.source / "chain-meta.json").write_text(json.dumps({
+            "network": "mainnet",
+            "block_count": 505010,
+            "genesis_hash": "00" * 32,
+            "validated_tip": "11" * 32,
+            "validated_by": "mock identity",
+            "first_height": 0,
+            "pruned": False,
+        }))
+        self.out = root / "out"
+        self.out.mkdir()
+        tools = root / "bin"
+        tools.mkdir()
+
+        cargo = tools / "cargo"
+        cargo.write_text("#!" + sys.executable + "\n" + '''
+import json, os, sys
+from pathlib import Path
+args = sys.argv
+source = Path(args[args.index("--datadir") + 1])
+target = Path(args[args.index("--out") + 1])
+assert source != Path(os.environ["PR100_TEST_SOURCE"])
+assert not (source / "install-id").exists()
+assert not (source / "core.seed").exists()
+assert json.loads((source / "chain-meta.json").read_text())["validated_by"] == ""
+if os.environ.get("PR100_TEST_MUTATE") == "1":
+    (source / "blocks.bin").write_bytes(b"changed")
+target.write_bytes(b"mock checkpoint; not a real snapshot")
+print("checkpoint..... 505000")
+''')
+        cargo.chmod(0o700)
+
+        # The production script uses shasum on Linux/macOS. Make the policy
+        # test portable to Termux without requiring Perl just for this test.
+        shasum = tools / "shasum"
+        shasum.write_text("#!" + sys.executable + "\n" + '''
+import hashlib, sys
+from pathlib import Path
+assert sys.argv[1:3] == ["-a", "256"]
+for name in sys.argv[3:]:
+    print(hashlib.sha256(Path(name).read_bytes()).hexdigest() + "  " + name)
+''')
+        shasum.chmod(0o700)
+        self.env = dict(os.environ)
+        self.env["PATH"] = str(tools) + os.pathsep + self.env["PATH"]
+        self.env["PR100_TEST_SOURCE"] = str(self.source)
+
+    def run_producer(self):
+        import subprocess
+        return subprocess.run(
+            ["bash", str(self.repo / "scripts/make-checkpoint-bootstrap.sh"),
+             "--datadir", str(self.source), "--out", str(self.out)],
+            env=self.env, cwd=self.repo, text=True, capture_output=True,
+            timeout=30,
+        )
+
+    def test_published_manifest_matches_both_assets(self):
+        import hashlib
+        import json
+        before = mod.fingerprint(self.source)
+        result = self.run_producer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        manifest = json.loads((self.out / "bootstrap.json").read_text())
+        archive = self.out / manifest["archive"]
+        checkpoint = self.out / manifest["checkpoint"]["file"]
+        self.assertEqual(
+            hashlib.sha256(archive.read_bytes()).hexdigest(),
+            manifest["blocks_bin_sha256"],
+        )
+        self.assertEqual(
+            hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+            manifest["checkpoint"]["sha256"],
+        )
+        self.assertEqual(checkpoint.stat().st_size, manifest["checkpoint"]["bytes"])
+        self.assertEqual(archive.read_bytes(), (self.source / "blocks.bin").read_bytes())
+        self.assertEqual(mod.fingerprint(self.source), before)
+        self.assertFalse((self.out / "core.seed").exists())
+        self.assertFalse((self.out / "install-id").exists())
+
+    def test_active_source_lock_refused(self):
+        import fcntl
+        with (self.source / ".nightfall-lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_producer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_changed_staged_archive_never_published(self):
+        self.env["PR100_TEST_MUTATE"] = "1"
+        result = self.run_producer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Validated source differs", result.stderr)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_existing_output_refused_without_overwriting(self):
+        sentinel = self.out / "bootstrap.json"
+        sentinel.write_bytes(b"existing publication")
+        result = self.run_producer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(sentinel.read_bytes(), b"existing publication")
+
+
+
 if __name__ == "__main__":
     unittest.main()
