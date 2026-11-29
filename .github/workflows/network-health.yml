@@ -1,0 +1,34 @@
+name: Network Health Regression
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/network_health.py'
+      - 'scripts/test_network_health.py'
+      - '.github/workflows/network-health.yml'
+  push:
+    paths:
+      - 'scripts/network_health.py'
+      - 'scripts/test_network_health.py'
+      - '.github/workflows/network-health.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python syntax validation
+        run: |
+          python3 -m py_compile \
+            scripts/network_health.py \
+            scripts/test_network_health.py
+
+      - name: Offline regression suite
+        run: |
+          python3 scripts/test_network_health.py
