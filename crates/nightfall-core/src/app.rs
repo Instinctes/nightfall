@@ -406,6 +406,7 @@ impl App {
         let mut vault_ui = crate::vault_ui::VaultUi::default();
         vault_ui.custody = custody;
         vault_ui.has_snapshot = has_snapshot;
+        vault_ui.auto_lock = load_auto_lock(&datadir);
         let mut app = Self {
             network,
             datadir: datadir.clone(),
@@ -709,6 +710,27 @@ impl App {
                         .into(),
                 );
             }
+        }
+    }
+
+    /// Settings → Vault → Auto-lock. Applies at once; if it cannot be saved
+    /// the next start falls back to the default, which locks on leaving.
+    pub fn set_auto_lock(&mut self, mode: crate::vault_ui::AutoLock) {
+        use std::io::Write;
+        self.vault_ui.auto_lock = mode;
+        self.vault_ui.touch();
+        let saved = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&self.datadir)?;
+            let mut file = std::fs::File::create(self.datadir.join("auto_lock"))?;
+            file.write_all(mode.key().as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(error) = saved {
+            tracing::warn!(%error, "cannot save the auto-lock preference");
+            self.vault_ui.error = Some(
+                "The auto-lock setting applies now but could not be saved. Check the data folder permissions."
+                    .into(),
+            );
         }
     }
 
@@ -2779,6 +2801,12 @@ impl App {
         if let Some(action) = self.vault_ui.show(ui, available) {
             self.request_vault(action, ctx);
         }
+        if matches!(self.vault_ui.custody, Custody::Unlocked | Custody::Locked) {
+            ui.add_space(14.0);
+            if let Some(mode) = crate::views::auto_lock_card(ui, self.vault_ui.auto_lock) {
+                self.set_auto_lock(mode);
+            }
+        }
     }
 
     fn vault_gate(&mut self, ctx: &egui::Context) -> bool {
@@ -2981,6 +3009,12 @@ fn load_flag(datadir: &std::path::Path, name: &str, default: bool) -> bool {
         .ok()
         .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
         .unwrap_or(default)
+}
+
+fn load_auto_lock(datadir: &std::path::Path) -> crate::vault_ui::AutoLock {
+    std::fs::read_to_string(datadir.join("auto_lock"))
+        .map(|text| crate::vault_ui::AutoLock::parse(&text))
+        .unwrap_or_default()
 }
 
 fn load_backup_acked(datadir: &std::path::Path) -> bool {
