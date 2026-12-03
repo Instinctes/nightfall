@@ -1229,6 +1229,22 @@ fn three_node_survival_after_origin_failure() {
 
     assert_recovered_state_agreement(&[&a, &b, &c]);
 
+    let expected_chain = c.status().expect("state before crash");
+    let expected_money = validated_recovered_state(&c).expect("monetary state before crash");
+
+    // A restart must recover local state, not repair it from a peer.
+    let mut c = c;
+    c.child.kill().expect("terminate recovering node");
+    let killed = c.child.wait().expect("wait for terminated node");
+    assert!(!killed.success(), "expected an abrupt termination");
+
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&killed),
+        Some(9),
+        "expected SIGKILL"
+    );
+
     drop(c);
     drop(b);
     drop(a);
@@ -1236,6 +1252,36 @@ fn three_node_survival_after_origin_failure() {
     drop(c_to_b);
     drop(a_to_b);
     drop(b_to_a);
+
+    let restored = Node::spawn(c_spec.clone(), false, &[]);
+
+    wait_until("isolated restart ready", START_TIMEOUT, || {
+        let response = rpc_call(restored.spec.rpc, "status", json!({}))?;
+        Ok(response["result"]["loading"].as_bool() == Some(false))
+    })
+    .expect("isolated restart did not finish loading");
+
+    let recovered_chain = restored.status().expect("isolated chain state");
+
+    assert_eq!(recovered_chain.peers, 0, "unexpected recovery peer");
+    assert!(
+        recovered_chain.same_chain(&expected_chain),
+        "isolated restart changed chain state"
+    );
+
+    assert_eq!(
+        validated_recovered_state(&restored).expect("isolated monetary state"),
+        expected_money,
+        "isolated restart changed monetary state"
+    );
+
+    assert_eq!(
+        restored.status().expect("final isolated status").peers,
+        0,
+        "unexpected peer during verification"
+    );
+
+    drop(restored);
 
     fs::remove_dir_all(&root).expect("remove successful lab datadirs");
 }
