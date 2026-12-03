@@ -3448,6 +3448,52 @@ pub fn network(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
 // -------------------------------------------------------------- settings ---
 
+/// Settings → Vault → Auto-lock. Returns a newly chosen mode.
+pub fn auto_lock_card(
+    ui: &mut egui::Ui,
+    current: crate::vault_ui::AutoLock,
+) -> Option<crate::vault_ui::AutoLock> {
+    use crate::vault_ui::AutoLock;
+    titled_card(ui, "Auto-lock", |ui| {
+        ui.set_width(ui.available_width());
+        let labels: Vec<&str> = AutoLock::ALL.iter().map(|mode| mode.label()).collect();
+        let selected = AutoLock::ALL
+            .iter()
+            .position(|mode| *mode == current)
+            .unwrap_or(0);
+        let picked = segmented(ui, "auto-lock", &labels, selected).map(|i| AutoLock::ALL[i]);
+        let shown = picked.unwrap_or(current);
+        ui.add_space(8.0);
+        let text = match shown {
+            AutoLock::Leave => {
+                "Locks as soon as you switch to another app or minimise the window, and \
+                 after 5 minutes without input. The safest choice."
+            }
+            AutoLock::Idle5 | AutoLock::Idle15 | AutoLock::Idle60 => {
+                "Stays unlocked while you work in other windows and locks after this long \
+                 without input in the wallet."
+            }
+            AutoLock::Never => {
+                "Stays unlocked until you lock it yourself (⌘L, or Ctrl+L) or quit Core. \
+                 Anyone who can use this computer while Core is open can send your coins."
+            }
+        };
+        ui.label(RichText::new(text).size(11.5).color(TEXT_DIM));
+        if shown != AutoLock::Leave {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Your password still protects the wallet file on disk. Lock wallet and \
+                     quitting Core always lock it.",
+                )
+                .size(11.0)
+                .color(TEXT_FAINT),
+            );
+        }
+        picked.filter(|mode| *mode != current)
+    })
+}
+
 pub fn settings(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     // Width comes from the page shell — banners and these cards share it.
     let section = workspace_switch(
@@ -4038,6 +4084,41 @@ mod amount_field_tests {
             let text = amount_field_text(darks);
             assert!(!text.contains(','), "{text}");
             assert_eq!(parse_amount(&text), Ok(darks), "{text}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod auto_lock_card_tests {
+    use super::*;
+    use crate::vault_ui::AutoLock;
+
+    #[test]
+    fn auto_lock_card_fits_narrow_and_wide_settings() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        // Core's window is at least 1160 points wide, so Settings content is
+        // never narrower than about 560.
+        for width in [560.0, 760.0, 1100.0] {
+            for mode in AutoLock::ALL {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let right = ui.max_rect().right();
+                        assert_eq!(auto_lock_card(ui, mode), None, "no click, no change");
+                        assert!(
+                            ui.min_rect().right() <= right + 1.0,
+                            "{mode:?} overflows at {width}"
+                        );
+                    });
+                });
+            }
         }
     }
 }

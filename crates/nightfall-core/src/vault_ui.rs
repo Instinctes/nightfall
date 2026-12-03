@@ -17,6 +17,75 @@ use zeroize::{Zeroize, Zeroizing};
 
 const AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
 
+/// When an unlocked wallet locks itself. Settings → Vault → Auto-lock.
+///
+/// `Leave` is the default and the behaviour every earlier release had: the
+/// wallet locks the moment the window loses focus or is hidden, and after five
+/// minutes without input. The other choices drop the focus rule and keep only
+/// an idle timer, or none at all; an explicit Lock and quitting Core still
+/// lock in every mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AutoLock {
+    #[default]
+    Leave,
+    Idle5,
+    Idle15,
+    Idle60,
+    Never,
+}
+
+impl AutoLock {
+    pub const ALL: [AutoLock; 5] = [
+        AutoLock::Leave,
+        AutoLock::Idle5,
+        AutoLock::Idle15,
+        AutoLock::Idle60,
+        AutoLock::Never,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AutoLock::Leave => "When I leave",
+            AutoLock::Idle5 => "5 min",
+            AutoLock::Idle15 => "15 min",
+            AutoLock::Idle60 => "1 hour",
+            AutoLock::Never => "Never",
+        }
+    }
+
+    /// The value stored in the data folder's `auto_lock` file.
+    pub fn key(self) -> &'static str {
+        match self {
+            AutoLock::Leave => "leave",
+            AutoLock::Idle5 => "5",
+            AutoLock::Idle15 => "15",
+            AutoLock::Idle60 => "60",
+            AutoLock::Never => "never",
+        }
+    }
+
+    /// Anything unknown or damaged falls back to the strictest setting.
+    pub fn parse(text: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.key() == text.trim())
+            .unwrap_or_default()
+    }
+
+    fn on_leave(self) -> bool {
+        self == AutoLock::Leave
+    }
+
+    fn idle(self) -> Option<Duration> {
+        match self {
+            AutoLock::Leave | AutoLock::Idle5 => Some(AUTO_LOCK),
+            AutoLock::Idle15 => Some(Duration::from_secs(15 * 60)),
+            AutoLock::Idle60 => Some(Duration::from_secs(60 * 60)),
+            AutoLock::Never => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Prepare,
@@ -565,6 +634,80 @@ mod tests {
     }
 
     #[test]
+    fn auto_lock_choices_keep_or_drop_the_focus_rule() {
+        let unlocked = |auto_lock| VaultUi {
+            custody: Custody::Unlocked,
+            auto_lock,
+            ..Default::default()
+        };
+        let minute = Duration::from_secs(60);
+
+        // The default is unchanged: leaving locks at once.
+        let mut ui = unlocked(AutoLock::default());
+        let start = ui.last_activity;
+        assert_eq!(AutoLock::default(), AutoLock::Leave);
+        assert!(ui.observe_activity(false, false, false, start));
+        assert!(ui.discard_unlock);
+
+        // Timers: looking away does not lock, idling past the limit does,
+        // also while the window is in the background or hidden.
+        for (mode, limit) in [
+            (AutoLock::Idle5, 5),
+            (AutoLock::Idle15, 15),
+            (AutoLock::Idle60, 60),
+        ] {
+            let mut ui = unlocked(mode);
+            let start = ui.last_activity;
+            assert!(!ui.observe_activity(false, false, false, start + minute));
+            assert!(!ui.observe_activity(true, true, false, start + minute));
+            assert!(
+                !ui.discard_unlock,
+                "{mode:?} must not drop a background unlock"
+            );
+            assert!(!ui.observe_activity(true, false, false, start + minute * (limit - 1)));
+            assert!(ui.observe_activity(false, false, false, start + minute * limit));
+            assert!(ui.observe_activity(true, false, true, start + minute * limit));
+        }
+
+        // Never: no focus rule, no timer.
+        let mut ui = unlocked(AutoLock::Never);
+        let start = ui.last_activity;
+        assert!(!ui.observe_activity(false, false, false, start + minute * 600));
+        assert!(!ui.observe_activity(true, true, false, start + minute * 600));
+        assert!(!ui.observe_activity(true, false, false, start + minute * 6000));
+        assert!(!ui.discard_unlock);
+
+        // Hiding the window still empties the entry boxes in every mode.
+        let mut ui = VaultUi {
+            custody: Custody::Locked,
+            auto_lock: AutoLock::Never,
+            ..Default::default()
+        };
+        credentials(&mut ui, PASSWORD);
+        assert!(!ui.observe_activity(true, true, false, Instant::now()));
+        assert!(ui.password.is_empty());
+
+        // A locked wallet is never asked to lock again.
+        let mut ui = VaultUi {
+            custody: Custody::Locked,
+            ..Default::default()
+        };
+        let start = ui.last_activity;
+        assert!(!ui.observe_activity(true, false, false, start + minute * 10));
+    }
+
+    #[test]
+    fn auto_lock_setting_round_trips_and_fails_strict() {
+        for mode in AutoLock::ALL {
+            assert_eq!(AutoLock::parse(mode.key()), mode);
+            assert_eq!(AutoLock::parse(&format!("{}\n", mode.key())), mode);
+        }
+        for damaged in ["", "0", "nevermind", "LEAVE", "-1", "5 min"] {
+            assert_eq!(AutoLock::parse(damaged), AutoLock::Leave);
+        }
+    }
+
+    #[test]
     fn custody_cards_fit_mobile_sized_and_desktop_content_widths() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
@@ -885,6 +1028,7 @@ pub struct VaultUi {
     completed: Option<JobResult>,
     discard_unlock: bool,
     last_activity: Instant,
+    pub auto_lock: AutoLock,
 }
 
 impl Default for VaultUi {
@@ -907,6 +1051,7 @@ impl Default for VaultUi {
             completed: None,
             discard_unlock: false,
             last_activity: Instant::now(),
+            auto_lock: AutoLock::Leave,
         }
     }
 }
@@ -953,21 +1098,41 @@ impl VaultUi {
         // lost must never publish its keys, and an unlocked wallet still locks
         // itself the moment it stops being looked at. Both happen from the
         // first frame, with no grace at all.
+        //
+        // Both rules belong to the default `AutoLock::Leave`. A person who has
+        // chosen an idle timer or Never in Settings keeps the wallet unlocked
+        // while they look at another window; the idle timer still runs then,
+        // because input to other apps is not activity in the wallet.
         if hidden {
             self.clear_fields();
-            self.discard_unlock = true;
-            return self.custody == Custody::Unlocked;
         }
-        if !focused {
-            self.discard_unlock = true;
-            return self.custody == Custody::Unlocked;
+        if hidden || !focused {
+            if self.auto_lock.on_leave() {
+                self.discard_unlock = true;
+                return self.custody == Custody::Unlocked;
+            }
+            return self.idle_expired(now);
         }
         // Check expiry before accepting a newly arriving input event.
-        let expired = now.saturating_duration_since(self.last_activity) >= AUTO_LOCK;
+        let expired = self.idle_expired(now);
         if activity {
             self.last_activity = now;
         }
-        expired && self.custody == Custody::Unlocked
+        expired
+    }
+
+    fn idle_expired(&self, now: Instant) -> bool {
+        self.custody == Custody::Unlocked
+            && self
+                .auto_lock
+                .idle()
+                .is_some_and(|limit| now.saturating_duration_since(self.last_activity) >= limit)
+    }
+
+    /// Restart the idle clock, so a newly chosen, shorter timer does not
+    /// lock the wallet in the same frame the person picked it.
+    pub fn touch(&mut self) {
+        self.last_activity = Instant::now();
     }
 
     pub fn refresh(&mut self, wallet: &Arc<Mutex<WalletState>>) {
