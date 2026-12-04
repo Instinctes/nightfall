@@ -204,6 +204,14 @@ impl PaymentRequest {
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
             let value = decode_component(raw)?;
+            // A character that never needs escaping must not arrive escaped:
+            // `%6dainnet` and `mainnet` would be one request with two
+            // spellings, and two readers could show different text for it
+            // (NF-2026-011). Literal characters stay accepted — people type
+            // and paste these.
+            if escapes_unreserved(raw) {
+                return Err(RequestError::BadEncoding);
+            }
             // Repeats are refused rather than last-wins: two amounts in one
             // request means nobody knows which one the payee meant.
             match key {
@@ -391,6 +399,22 @@ fn decode_component(raw: &str) -> Result<String, RequestError> {
     String::from_utf8(out).map_err(|_| RequestError::BadEncoding)
 }
 
+/// Does `raw` percent-escape a character that `encode_component` leaves as
+/// it is? Malformed escapes are left for `decode_component` to refuse.
+fn escapes_unreserved(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'%'
+            && bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .is_some_and(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~')
+                })
+    })
+}
+
 /// Percent-encode everything that is not plainly safe.
 ///
 /// Deliberately conservative: anything outside unreserved ASCII is escaped,
@@ -420,6 +444,28 @@ mod tests {
 
     fn uri(query: &str) -> String {
         format!("{SCHEME}:{}?{query}", address().encode())
+    }
+
+    #[test]
+    fn a_value_has_one_spelling_on_the_plain_path_too() {
+        assert!(PaymentRequest::parse(&uri("network=mainnet")).is_ok());
+        for odd in [
+            "network=%6dainnet",
+            "network=main%6Eet",
+            "amount=%31",
+            "memo=%41",
+        ] {
+            assert_eq!(
+                PaymentRequest::parse(&uri(odd)),
+                Err(RequestError::BadEncoding),
+                "{odd}"
+            );
+        }
+        // Whatever this wallet writes, it reads back unchanged.
+        let request =
+            PaymentRequest::parse(&uri("network=mainnet&amount=150000000&memo=rent%20june"))
+                .unwrap();
+        assert_eq!(PaymentRequest::parse(&request.to_uri()).unwrap(), request);
     }
 
     #[test]

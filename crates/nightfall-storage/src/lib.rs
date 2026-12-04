@@ -1710,11 +1710,34 @@ pub fn now_unix() -> u64 {
 /// (`0644`). Any other account on the machine could read the wallet seed and
 /// steal every coin (audit finding W-01).
 pub fn write_secret_file(path: &Path, contents: &str) -> anyhow::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+            // A directory made for a secret is private too.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+        }
     }
-    fs::write(path, contents)?;
+    // Created with owner-only permissions from the first byte. Writing first
+    // and narrowing afterwards left a window in which another local account
+    // could open the seed (NF-2026-006).
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // An existing file keeps its old mode through `open`; narrow it before
+    // the secret goes in.
     harden_permissions(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -1764,6 +1787,38 @@ fn getrandom_bytes(out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_is_private_from_its_first_byte() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("nf-secret-{}-{}", std::process::id(), now_unix()));
+        let path = dir.join("wallet").join("seed");
+        write_secret_file(&path, "00ff").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "00ff");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        // Rewriting an existing, too-open file narrows it before writing.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_secret_file(&path, "abcd").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "abcd");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Crash-injection analogue: an import persisted only the first chain
     /// file and its journal before the process disappeared. The remaining

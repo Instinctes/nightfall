@@ -516,6 +516,21 @@ impl LedgerState {
                 index: 0,
                 source: e,
             })?;
+        self.check_tx_state(tx, next_height)
+    }
+
+    /// The part of [`check_tx_acceptable`](Self::check_tx_acceptable) that
+    /// reads the UTXO set: inputs exist, are mature and are signed for, and
+    /// no output already exists. Cheap — no range proof is touched.
+    ///
+    /// Only for a transaction whose stateless rules were already verified for
+    /// the same network and fork state. A node runs those proofs without its
+    /// lock and then takes the lock for this.
+    pub fn check_tx_state(&self, tx: &Transaction, next_height: Height) -> Result<(), LedgerError> {
+        if tx.is_coinbase() {
+            return Err(LedgerError::CoinbaseInMempool);
+        }
+        let binding = self.binding_active(next_height);
         // Before the fork the binding fields are optional, but a transaction
         // that carries them must carry valid ones, or it would be relayed now
         // and refused the moment the fork activates.

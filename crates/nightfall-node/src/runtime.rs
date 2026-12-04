@@ -567,6 +567,12 @@ impl NodeInner {
 
     pub fn submit_tx(&mut self, tx: Transaction) -> Result<String, String> {
         self.chain.precheck_tx(&tx).map_err(|e| e.to_string())?;
+        self.submit_checked_tx(tx)
+    }
+
+    /// The rest of [`submit_tx`](Self::submit_tx) for a transaction whose
+    /// admission checks already passed.
+    fn submit_checked_tx(&mut self, tx: Transaction) -> Result<String, String> {
         let id = tx.txid().to_hex();
         match self.mempool.insert_checked(tx.clone(), now_unix()) {
             nightfall_consensus::InsertOutcome::Added => {}
@@ -574,7 +580,11 @@ impl NodeInner {
             nightfall_consensus::InsertOutcome::Conflict => {
                 return Err("another pending transaction already spends one of these inputs".into())
             }
-            nightfall_consensus::InsertOutcome::Full => return Ok(id),
+            // Never report a payment as accepted that was neither stored nor
+            // relayed: the wallet would show it pending forever.
+            nightfall_consensus::InsertOutcome::Full => {
+                return Err("this node's mempool is full; try again shortly".into())
+            }
         }
         // Origin always stems: the first hop is one random peer, not a
         // broadcast that paints this node as the sender.
@@ -2547,6 +2557,31 @@ fn claim_probe_slot(
 }
 
 #[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn one_peer_cannot_buy_unbounded_verification() {
+        let mut budget = TxBudget::new();
+        // A full 512-output transaction passes from a fresh peer…
+        assert!(budget.take(512 + 64 + 1));
+        // …but a stream of them runs dry within a burst.
+        let mut taken = 0;
+        while budget.take(577) {
+            taken += 1;
+            assert!(taken < 100, "budget never ran out");
+        }
+        assert!(taken < 10, "a burst allows {taken} more");
+    }
+
+    #[test]
+    fn inbound_seats_per_address_are_few() {
+        const { assert!(MAX_INBOUND_PER_IP >= 2) };
+        const { assert!(MAX_INBOUND_PER_IP * 8 <= MAX_PEERS) };
+    }
+}
+
+#[cfg(test)]
 mod directory_ttl_tests {
     use super::*;
 
@@ -3032,6 +3067,10 @@ fn evict_synced_inbound(state: &SharedState, protect: &str) -> bool {
 
 // -------------------------------------------------------------------- p2p ---
 
+/// Inbound sessions one source address may hold at once. Generous for a few
+/// nodes behind one NAT; far below the 128 seats one host could take before.
+const MAX_INBOUND_PER_IP: usize = 4;
+
 fn p2p_listen_loop(
     addr: String,
     state: SharedState,
@@ -3052,10 +3091,13 @@ fn p2p_listen_loop(
     tracing::info!("p2p listening on {addr}");
 
     let pending = Arc::new(AtomicUsize::new(0));
+    // Open inbound connections per source address (NF-2026-005). Without this
+    // one host could hold every seat.
+    let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
 
     while !shutdown.is_requested() {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, from)) => {
                 if shutdown.is_requested() {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     break;
@@ -3090,7 +3132,24 @@ fn p2p_listen_loop(
                     continue;
                 }
 
+                let ip = from.ip();
+                let counted = !ip.is_loopback();
+                if counted {
+                    let mut open = per_ip.lock().unwrap();
+                    let n = open.entry(ip).or_insert(0);
+                    if *n >= MAX_INBOUND_PER_IP {
+                        tracing::debug!(
+                            "{ip}: {MAX_INBOUND_PER_IP} connections already open, dropping"
+                        );
+                        drop(open);
+                        pending.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+                    *n += 1;
+                }
+
                 let seat = Arc::clone(&pending);
+                let ip_seats = Arc::clone(&per_ip);
 
                 child_workers.spawn(move || {
                     struct Release(Arc<AtomicUsize>);
@@ -3101,7 +3160,26 @@ fn p2p_listen_loop(
                         }
                     }
 
+                    struct ReleaseIp(
+                        Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+                        Option<std::net::IpAddr>,
+                    );
+
+                    impl Drop for ReleaseIp {
+                        fn drop(&mut self) {
+                            if let (Some(ip), Ok(mut open)) = (self.1, self.0.lock()) {
+                                if let Some(n) = open.get_mut(&ip) {
+                                    *n = n.saturating_sub(1);
+                                    if *n == 0 {
+                                        open.remove(&ip);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let _seat = Release(seat);
+                    let _ip_seat = ReleaseIp(ip_seats, counted.then_some(ip));
 
                     if stop.is_requested() {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -3453,6 +3531,197 @@ fn prepare_live_socket(stream: &TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------- transaction admission --
+//
+// Verifying a transaction means checking up to 512 range proofs and several
+// hundred signatures — seconds of CPU on a small machine. Until 1.1.9 that ran
+// while the node's one lock was held, so a single peer replaying one
+// well-formed transaction with a made-up input could stall block
+// application, mining and every RPC indefinitely (NF-2026-003).
+//
+// Now: the stateless checks run without the lock, their result is remembered
+// by the transaction's full content (a replay costs a hash, not a proof
+// check), each peer has a verification budget, and the lock is taken only for
+// the cheap UTXO lookups. The order of the checks is unchanged, so a peer
+// still learns nothing about which outputs exist.
+
+/// Was the transaction new to this node, or already held?
+pub(crate) enum Admission {
+    Fresh,
+    Known,
+}
+
+/// Results of stateless verification, by content hash. Bounded; oldest out.
+struct StatelessCache {
+    results: HashMap<[u8; 32], bool>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+const STATELESS_CACHE_ENTRIES: usize = 8_192;
+
+static STATELESS_CACHE: std::sync::OnceLock<Mutex<StatelessCache>> = std::sync::OnceLock::new();
+
+fn stateless_cache() -> &'static Mutex<StatelessCache> {
+    STATELESS_CACHE.get_or_init(|| {
+        Mutex::new(StatelessCache {
+            results: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        })
+    })
+}
+
+/// Hash of everything in the transaction, proofs included. The txid does not
+/// cover range proofs or signatures, so it cannot key a verification result.
+fn tx_content_key(tx: &Transaction, ctx: &[u8], binding: bool) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let body = serde_json::to_vec(tx).ok()?;
+    let mut h = Sha256::new();
+    h.update(b"nightfall:stateless-verdict:v1");
+    h.update((ctx.len() as u64).to_le_bytes());
+    h.update(ctx);
+    h.update([u8::from(binding)]);
+    h.update(body);
+    Some(h.finalize().into())
+}
+
+/// Stateless admission without the node lock. `Ok(Fresh)` means the proofs
+/// and signatures hold and the caller should run the state checks under the
+/// lock (`Chain::precheck_tx_state`).
+pub(crate) fn admit_tx(state: &SharedState, tx: &Transaction) -> Result<Admission, String> {
+    let (ctx, binding, known) = {
+        let g = state.lock().unwrap();
+        let (ctx, binding) = g.chain.tx_stateless_params();
+        (
+            ctx,
+            binding,
+            g.mempool.txs.contains_key(&tx.txid().to_hex()),
+        )
+    };
+    if known {
+        return Ok(Admission::Known);
+    }
+    if tx.is_coinbase() {
+        return Err("coinbase transactions are not relayed".into());
+    }
+    let key = tx_content_key(tx, ctx, binding).ok_or("transaction does not serialize")?;
+    if let Some(&ok) = stateless_cache().lock().unwrap().results.get(&key) {
+        return if ok {
+            Ok(Admission::Fresh)
+        } else {
+            Err("transaction failed verification before".into())
+        };
+    }
+    let verdict = tx.verify_stateless_rules(ctx, binding);
+    {
+        let mut cache = stateless_cache().lock().unwrap();
+        if cache.results.insert(key, verdict.is_ok()).is_none() {
+            cache.order.push_back(key);
+            while cache.order.len() > STATELESS_CACHE_ENTRIES {
+                if let Some(old) = cache.order.pop_front() {
+                    cache.results.remove(&old);
+                }
+            }
+        }
+    }
+    verdict
+        .map(|()| Admission::Fresh)
+        .map_err(|e| e.to_string())
+}
+
+/// RPC and phone API entry point: proofs outside the lock, state inside.
+pub(crate) fn submit_tx_unlocked(state: &SharedState, tx: Transaction) -> Result<String, String> {
+    match admit_tx(state, &tx)? {
+        Admission::Known => Ok(tx.txid().to_hex()),
+        Admission::Fresh => {
+            let mut g = state.lock().unwrap();
+            g.chain.precheck_tx_state(&tx).map_err(|e| e.to_string())?;
+            g.submit_checked_tx(tx)
+        }
+    }
+}
+
+/// A generous estimate of a block's JSON size on the wire: byte arrays are
+/// written as decimal numbers, about 3.4 characters per byte.
+fn approx_wire_bytes(block: &Block) -> usize {
+    let b = &block.body;
+    2_048 + b.outputs.len() * 3_400 + b.inputs.len() * 700 + b.kernels.len() * 900
+}
+
+/// Blocks with invalid proof of work a peer may push before it is dropped.
+const MAX_BAD_BLOCKS_PER_PEER: u32 = 8;
+
+enum PushedPow {
+    /// Hashed without the lock and valid; pass on to `apply_block_prechecked`.
+    Checked(Option<PowVerdict>),
+    /// Hashed without the lock and invalid.
+    Invalid,
+    /// Not a candidate for our tip, or a branch: leave it to the normal paths.
+    Unknown,
+}
+
+/// Hash a pushed block's proof of work outside the node lock — but only if it
+/// would otherwise reach the hash: right height, our tip as parent, the
+/// expected difficulty. Anything else is refused by cheap checks first.
+fn pushed_block_pow(state: &SharedState, block: &Block) -> PushedPow {
+    let params = {
+        let g = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return PushedPow::Unknown,
+        };
+        let extends_tip = block.header.height == g.chain.next_height()
+            && block.header.prev_hash == g.chain.tip_hash()
+            && block.header.difficulty == g.chain.next_difficulty();
+        if !extends_tip {
+            return PushedPow::Unknown;
+        }
+        g.chain.pow_params()
+    };
+    let verdict = PowVerdict::compute(block, params);
+    if verdict.is_valid() {
+        PushedPow::Checked(Some(verdict))
+    } else {
+        PushedPow::Invalid
+    }
+}
+
+/// Verification work a transaction costs, in proof-sized units.
+fn tx_cost(tx: &Transaction) -> u64 {
+    (tx.inputs.len() + tx.outputs.len() + tx.kernels.len()).max(1) as u64
+}
+
+/// Per-peer token bucket for verification work. Generous for honest relay —
+/// a full 512-output transaction fits in a burst — and a hard ceiling on what
+/// one connection can make this node verify per second.
+struct TxBudget {
+    tokens: f64,
+    last: Instant,
+}
+
+impl TxBudget {
+    const BURST: f64 = 4_096.0;
+    const PER_SECOND: f64 = 512.0;
+
+    fn new() -> Self {
+        Self {
+            tokens: Self::BURST,
+            last: Instant::now(),
+        }
+    }
+
+    fn take(&mut self, cost: u64) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.last).as_secs_f64() * Self::PER_SECOND;
+        self.tokens = (self.tokens + refill).min(Self::BURST);
+        self.last = now;
+        if self.tokens >= cost as f64 {
+            self.tokens -= cost as f64;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn peer_io_loop(
     reader: &mut BufReader<TcpStream>,
     sess: &SessionHandle,
@@ -3463,6 +3732,8 @@ fn peer_io_loop(
     workers: &Arc<Workers>,
 ) -> anyhow::Result<()> {
     let introduced_at = std::time::Instant::now();
+    let mut tx_budget = TxBudget::new();
+    let mut bad_blocks = 0u32;
     loop {
         if shutdown.is_requested() {
             return Ok(());
@@ -3518,8 +3789,27 @@ fn peer_io_loop(
                     if from_height < g.chain.first_height {
                         Vec::new()
                     } else {
-                        g.chain
-                            .blocks_from(from_height, limit.min(MAX_BLOCKS_PER_REQUEST))
+                        // Clone only about what one reply can carry. Cloning
+                        // up to 128 full bodies under the lock and trimming
+                        // afterwards let any peer make this node copy hundreds
+                        // of megabytes per request.
+                        let skip = (from_height - g.chain.first_height) as usize;
+                        let mut bytes = 0usize;
+                        let mut page = Vec::new();
+                        for block in g
+                            .chain
+                            .blocks
+                            .iter()
+                            .skip(skip)
+                            .take(limit.min(MAX_BLOCKS_PER_REQUEST))
+                        {
+                            bytes += approx_wire_bytes(block);
+                            if !page.is_empty() && bytes > nightfall_types::MAX_MESSAGE_BYTES {
+                                break;
+                            }
+                            page.push(block.clone());
+                        }
+                        page
                     }
                 };
                 // Count limits alone are insufficient: 128 legitimate
@@ -3573,9 +3863,31 @@ fn peer_io_loop(
 
             PeerMsg::Block { block } => {
                 let height = block.header.height.0;
+                // Proof of work is a 32 MiB memory-hard hash. It is computed
+                // here, without the node lock; until 1.1.9 it ran under the
+                // lock, so a stream of blocks with the right height and parent
+                // and a made-up nonce kept the whole node busy. A peer whose
+                // blocks keep failing it is dropped.
+                let pow = match pushed_block_pow(state, &block) {
+                    PushedPow::Checked(verdict) => verdict,
+                    PushedPow::Invalid => {
+                        bad_blocks += 1;
+                        tracing::debug!("{peer_label}: block {height} has invalid proof of work");
+                        if bad_blocks >= MAX_BAD_BLOCKS_PER_PEER {
+                            return Err(anyhow::anyhow!(
+                                "peer keeps sending blocks with invalid proof of work"
+                            ));
+                        }
+                        continue;
+                    }
+                    PushedPow::Unknown => None,
+                };
                 let applied = {
                     let mut g = state.lock().unwrap();
-                    match g.chain.apply_block(block.clone(), now_unix()) {
+                    match g
+                        .chain
+                        .apply_block_prechecked(block.clone(), now_unix(), pow.as_ref())
+                    {
                         Ok(()) => {
                             g.mempool.remove_included(&block);
                             g.mempool.expire(now_unix());
@@ -3598,19 +3910,49 @@ fn peer_io_loop(
                     // It did not extend our tip. If its parent is a block we
                     // hold, this is a competing branch rather than junk, and
                     // refusing to look at it is how a fork becomes permanent.
+                    // A branch block must at least carry valid work for the
+                    // difficulty it claims; that hash is paid for here, without
+                    // the lock, and counts against the peer when it fails.
+                    let params = state.lock().map(|g| g.chain.pow_params()).ok();
+                    if let Some(params) = params {
+                        if pow.is_none() && !block.pow_is_valid(params) {
+                            bad_blocks += 1;
+                            if bad_blocks >= MAX_BAD_BLOCKS_PER_PEER {
+                                return Err(anyhow::anyhow!(
+                                    "peer keeps sending blocks with invalid proof of work"
+                                ));
+                            }
+                            continue;
+                        }
+                    }
                     consider_branch(state, block, peer_label);
                 }
             }
 
             PeerMsg::Tx { tx } => {
-                let newly = {
-                    let mut g = state.lock().unwrap();
-                    match g.chain.precheck_tx(&tx) {
-                        Ok(()) => g.mempool.insert(tx.clone(), now_unix()),
-                        Err(e) => {
-                            tracing::debug!("reject tx: {e}");
-                            false
+                // Proof work is paid for from this peer's budget, and runs
+                // without the node lock; see `admit_tx`.
+                if !tx_budget.take(tx_cost(&tx)) {
+                    tracing::debug!(
+                        "{peer_label}: transaction verification budget spent; tx ignored"
+                    );
+                    continue;
+                }
+                let newly = match admit_tx(state, &tx) {
+                    Ok(Admission::Fresh) => {
+                        let mut g = state.lock().unwrap();
+                        match g.chain.precheck_tx_state(&tx) {
+                            Ok(()) => g.mempool.insert(tx.clone(), now_unix()),
+                            Err(e) => {
+                                tracing::debug!("reject tx: {e}");
+                                false
+                            }
                         }
+                    }
+                    Ok(Admission::Known) => false,
+                    Err(e) => {
+                        tracing::debug!("reject tx: {e}");
+                        false
                     }
                 };
                 if newly {
@@ -3752,20 +4094,33 @@ fn consider_branch(state: &SharedState, block: Block, peer_label: &str) {
     // known parent before storing therefore discarded the entire branch after
     // its first block — the run could never grow past one, and never outweigh
     // anything.
+    // Only the reorg window matters: a fork deeper than MAX_REORG_DEPTH is
+    // refused below anyway. Until 1.1.9 this hashed every block header in the
+    // chain — over 600,000 on a full node — under the node lock, for any
+    // rejected block a peer pushed, however made-up its parent (NF-local).
+    let window = nightfall_consensus::MAX_REORG_DEPTH + 1;
+    let first = g.chain.blocks.len().saturating_sub(window);
+    let recent: HashMap<[u8; 32], usize> = g.chain.blocks[first..]
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.hash().0, first + i))
+        .collect();
+
+    // A block is kept only if its parent is a recent block of ours or a block
+    // already in the buffer. A made-up parent is not a branch.
+    let parent = block.header.prev_hash.0;
+    let parent_in_branch = g.branch.values().any(|b| b.hash().0 == parent);
+    if !recent.contains_key(&parent) && !parent_in_branch {
+        return;
+    }
     if g.branch.len() >= MAX_BRANCH_BLOCKS {
         g.branch.clear();
     }
-    g.branch.insert(block.header.prev_hash.0, block);
+    g.branch.insert(parent, block);
 
-    // The fork root is the highest block of ours that something in the buffer
-    // claims as its parent. Searching from the tip backwards finds a recent
-    // fork immediately, which is the common case.
-    let Some(fork_at) = g
-        .chain
-        .blocks
-        .iter()
-        .rposition(|b| g.branch.contains_key(&b.hash().0))
-    else {
+    // The fork root is the highest recent block of ours that something in the
+    // buffer claims as its parent.
+    let Some(fork_at) = g.branch.keys().filter_map(|p| recent.get(p).copied()).max() else {
         return;
     };
 
