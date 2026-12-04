@@ -55,9 +55,10 @@ had time to update.
 
 ## Thank you
 
-Thank you to the NIGHT miner who reviewed the 1.1.7 source, reported these
-issues responsibly, and gave us time to fix them before anything was made
-public. They will be credited by name in the advisory if they wish.
+A big thank you to **Thunder** (goodgamer10710 on Discord), a NIGHT miner who
+reviewed the 1.1.7 source line by line, found and reported these issues
+responsibly, and gave us the time to fix them before anything was made public.
+The network is safer because of that work.
 
 ## Upgrading
 
