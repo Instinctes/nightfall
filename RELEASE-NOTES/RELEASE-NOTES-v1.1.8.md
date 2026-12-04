@@ -67,6 +67,19 @@ counts before the checkpoint are not known. Core, `nightfalld` and the RPC
 - A node killed abruptly recovers exactly the same chain and supply on its
   own, without peers.
 
+## Thank you, nightfall-wizard
+
+Most of this release was written by
+[nightfall-wizard](https://github.com/nightfall-wizard): the storage seals, the
+in-place migration, the checkpoint snapshots and their importer, the Core
+recovery path, and the write-failure and crash-recovery tests — several
+thousand lines, revised again and again through review and measured against
+real mainnet data. The same contributor also brought the bounded coin
+selection, the IPv6 peer filter, the fail-closed mobile scan and the Android
+GPU fix in 1.1.7, and the real multi-node devnet fault harness that checks
+partitions, competing chains and recovery before every release. A big thank
+you for all of it.
+
 ## Upgrading
 
 Close Core completely before replacing the app or binary. Keep your 24 words
