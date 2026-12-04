@@ -40,6 +40,7 @@
 //! closing it. Closing it needs a proof system that can authorise a spend
 //! without publishing a per-input signature.
 
+use crate::{BlockLimits, MAX_OUTPUT_PAYLOAD_BYTES};
 use nightfall_crypto::{
     domain, hash_multi, Commitment, KernelFeature, Output, SchnorrSig, TxKernel,
 };
@@ -47,7 +48,6 @@ use nightfall_types::Hash256;
 use serde::{Deserialize, Serialize};
 
 use crate::tx::{Input, Transaction};
-use crate::{MAX_BLOCK_INPUTS, MAX_BLOCK_KERNELS, MAX_BLOCK_OUTPUTS};
 
 /// The aggregated contents of a block.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,10 +65,25 @@ pub struct BlockBody {
 
 impl BlockBody {
     /// Cheap structural bound used before expensive cryptographic validation.
+    /// The limits before the hardening fork.
     pub fn exceeds_size_limits(&self) -> bool {
-        self.inputs.len() > MAX_BLOCK_INPUTS
-            || self.outputs.len() > MAX_BLOCK_OUTPUTS
-            || self.kernels.len() > MAX_BLOCK_KERNELS
+        self.exceeds_size_limits_at(false)
+    }
+
+    /// [`Self::exceeds_size_limits`] for a block below (`false`) or from
+    /// (`true`) the hardening fork. From the fork the limits are low enough
+    /// that every valid block fits one network message, and each output's
+    /// payload is bounded.
+    pub fn exceeds_size_limits_at(&self, hardened: bool) -> bool {
+        let limits = BlockLimits::at(hardened);
+        self.inputs.len() > limits.inputs
+            || self.outputs.len() > limits.outputs
+            || self.kernels.len() > limits.kernels
+            || (hardened
+                && self
+                    .outputs
+                    .iter()
+                    .any(|o| o.payload.len() > MAX_OUTPUT_PAYLOAD_BYTES))
     }
 
     /// Merge transactions into one aggregate and sort it canonically.

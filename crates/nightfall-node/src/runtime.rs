@@ -402,6 +402,11 @@ pub struct NodeInner {
     /// socket. Without a throttle, every 4-second Status tick would
     /// start the same download.
     pub last_reorg_fetch: HashMap<String, u64>,
+    /// Peers whose heavier branch failed validation, and until when we do
+    /// not download it again. Separate from `last_reorg_fetch` on purpose:
+    /// that map is capped, and peers on old rules after a network upgrade
+    /// must not fill it and lock out a peer with a valid heavier branch.
+    pub invalid_branch_until: HashMap<String, u64>,
     /// Last time a 1-second ticker stored the wall clock. A jump larger than
     /// [`SLEEP_GAP_SECS`] means the process was frozen (lid closed). Mining
     /// must not resume on the stale tip.
@@ -566,6 +571,7 @@ impl NodeInner {
     }
 
     pub fn submit_tx(&mut self, tx: Transaction) -> Result<String, String> {
+        self.chain.relay_fee_ok(&tx)?;
         self.chain.precheck_tx(&tx).map_err(|e| e.to_string())?;
         self.submit_checked_tx(tx)
     }
@@ -1150,6 +1156,7 @@ impl NodeHandle {
             ibd_buffer: BTreeMap::new(),
             reorg_in_flight: Arc::new(AtomicBool::new(false)),
             last_reorg_fetch: HashMap::new(),
+            invalid_branch_until: HashMap::new(),
             last_wall_tick: AtomicU64::new(now_unix()),
             confirmed_peers: HashSet::new(),
             suppressed_peers: HashSet::new(),
@@ -2310,7 +2317,7 @@ fn open_outbound_session(
         }
         let key = outbound_key(addr);
         g.session_height.insert(key.clone(), peer_h);
-        g.sessions.insert(key, write_clone, true)
+        g.sessions.insert(key, write_clone, true, intro.compact)
     };
 
     drop(pending_socket);
@@ -2493,6 +2500,11 @@ fn apply_ibd_page(inner: &mut NodeInner, page: IbdBatch, now: u64) -> IbdPage {
 }
 
 const REORG_FETCH_COOLDOWN_SECS: u64 = 15;
+/// After a peer's heavier branch fails validation, how long we leave it
+/// alone. A node still on the old rules after a network upgrade would
+/// otherwise be downloaded and refused again every 15 seconds.
+const INVALID_BRANCH_BACKOFF_SECS: u64 = 600;
+const INVALID_BRANCH_MAX_PEERS: usize = 4_096;
 
 /// Keys of `map` whose timestamp is younger than `ttl`, sorted.
 fn fresh_entries(map: &HashMap<String, u64>, now: u64, ttl: u64) -> Vec<String> {
@@ -2747,6 +2759,10 @@ fn kick_reorg_fetch(
     let now = now_unix();
     {
         let Ok(mut g) = state.lock() else { return };
+        g.invalid_branch_until.retain(|_, until| *until > now);
+        if g.invalid_branch_until.contains_key(&addr) {
+            return;
+        }
         if !claim_reorg_fetch_slot(&mut g.last_reorg_fetch, &addr, now) {
             return;
         }
@@ -3228,7 +3244,7 @@ fn handle_peer(
         (g.network, g.chain.genesis_hash)
     };
 
-    let (session_key, peer_height, peer_addr) = match read_msg(&mut reader)? {
+    let (session_key, peer_height, peer_addr, peer_compact) = match read_msg(&mut reader)? {
         PeerMsg::Hello {
             wire,
             network: net,
@@ -3236,6 +3252,7 @@ fn handle_peer(
             listen_port,
             height: peer_height,
             agent,
+            compact,
             ..
         } => {
             // Inbound never checked this, only outbound did — so the wire
@@ -3365,9 +3382,10 @@ fn handle_peer(
                     listen_port: our_port,
                     pruned: our_pruned,
                     first_height: our_first,
+                    compact: true,
                 },
             )?;
-            (session_key, peer_height, peer_addr)
+            (session_key, peer_height, peer_addr, compact)
         }
         other => {
             write_msg(
@@ -3429,7 +3447,8 @@ fn handle_peer(
                 .insert(session_key.clone(), addr.clone());
         }
 
-        g.sessions.insert(session_key.clone(), hello_writer, false)
+        g.sessions
+            .insert(session_key.clone(), hello_writer, false, peer_compact)
     };
 
     drop(pending_socket);
@@ -3588,18 +3607,22 @@ fn tx_content_key(tx: &Transaction, ctx: &[u8], binding: bool) -> Option<[u8; 32
 /// and signatures hold and the caller should run the state checks under the
 /// lock (`Chain::precheck_tx_state`).
 pub(crate) fn admit_tx(state: &SharedState, tx: &Transaction) -> Result<Admission, String> {
-    let (ctx, binding, known) = {
+    let (ctx, binding, known, fee) = {
         let g = state.lock().unwrap();
         let (ctx, binding) = g.chain.tx_stateless_params();
         (
             ctx,
             binding,
             g.mempool.txs.contains_key(&tx.txid().to_hex()),
+            g.chain.relay_fee_ok(tx),
         )
     };
     if known {
         return Ok(Admission::Known);
     }
+    // Cheapest check first: a transaction below the relay minimum is not
+    // worth a single proof.
+    fee?;
     if tx.is_coinbase() {
         return Err("coinbase transactions are not relayed".into());
     }
@@ -4863,7 +4886,13 @@ fn sync_from_peer(state: &SharedState, addr: &str, shutdown: &Arc<Shutdown>) -> 
                 }
             }
             Ok(None) => tracing::debug!("peer {addr} chain is not heavier"),
-            Err(e) => tracing::warn!("peer {addr} offered an invalid chain: {e}"),
+            Err(e) => {
+                tracing::warn!("peer {addr} offered an invalid chain: {e}");
+                if g.invalid_branch_until.len() < INVALID_BRANCH_MAX_PEERS {
+                    g.invalid_branch_until
+                        .insert(addr.to_string(), now_unix() + INVALID_BRANCH_BACKOFF_SECS);
+                }
+            }
         }
         break;
     }

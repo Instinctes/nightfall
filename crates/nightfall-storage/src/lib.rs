@@ -1369,7 +1369,8 @@ impl ChainStore {
                 .ok_or_else(|| anyhow::anyhow!("pruned datadir has first_height 0"))?;
 
             let horizon = load_horizon_file(&self.horizon_path())?
-                .with_binding_height(network.binding_fork_height());
+                .with_binding_height(network.binding_fork_height())
+                .with_hardening_height(network.hardening_fork_height());
             if horizon.height.0 != expected_horizon_height {
                 anyhow::bail!(
                     "UTXO horizon is at height {}, expected {} for first stored body {}",
@@ -1486,7 +1487,8 @@ impl ChainStore {
             );
 
             let disk_horizon = load_horizon_file(&self.horizon_path())?
-                .with_binding_height(network.binding_fork_height());
+                .with_binding_height(network.binding_fork_height())
+                .with_hardening_height(network.hardening_fork_height());
 
             let horizon = chain
                 .horizon
@@ -1603,6 +1605,7 @@ fn load_horizon_file(path: &Path) -> anyhow::Result<LedgerState> {
         // The file does not say which network it belongs to; the loader
         // re-applies the right height for the chain it is building.
         binding_height: nightfall_types::NetworkId::Mainnet.binding_fork_height(),
+        hardening_height: nightfall_types::NetworkId::Mainnet.hardening_fork_height(),
     })
 }
 
@@ -2450,6 +2453,43 @@ mod tests {
 
             fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[test]
+    fn a_pruned_chain_past_the_hardening_fork_keeps_its_seals() {
+        use nightfall_crypto::WalletKeys;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("nf-prune-fork-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = ChainStore::new(&dir);
+        let miner = WalletKeys::generate().address();
+        let mut chain = Chain::new_fair(NetworkId::Devnet).unwrap();
+        let past = NetworkId::Devnet.hardening_fork_height() + 12;
+        for i in 0..past {
+            chain
+                .mine_block(&miner, vec![], now_unix() + i * 15)
+                .unwrap();
+        }
+        // The horizon itself lies past the fork.
+        chain.prune_keep(4).unwrap();
+        assert!(chain.first_height > NetworkId::Devnet.hardening_fork_height());
+
+        store.save(&chain).unwrap();
+        assert!(
+            store.is_own_file_trusted(),
+            "the seal must not depend on the leaf scheme the checker applies"
+        );
+        let loaded = store.load_or_new(NetworkId::Devnet).unwrap();
+        assert_eq!(loaded.tip_hash(), chain.tip_hash());
+        assert_eq!(loaded.ledger.utxo_root(), chain.ledger.utxo_root());
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

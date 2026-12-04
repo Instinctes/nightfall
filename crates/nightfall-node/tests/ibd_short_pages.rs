@@ -88,6 +88,8 @@ fn real_node_recovers_every_short_wire_page() {
                 listen_port: 0,
                 pruned: false,
                 first_height: 0,
+                // An older peer: the node must keep speaking plain JSON.
+                compact: false,
             },
         )
         .expect("send hello_ok");

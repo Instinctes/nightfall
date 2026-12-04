@@ -10,7 +10,7 @@
 
 use nightfall_consensus::Block;
 use nightfall_ledger::Transaction;
-use nightfall_p2p::{broadcast_block, broadcast_tx, write_msg, PeerMsg};
+use nightfall_p2p::{broadcast_block_mode, broadcast_tx_mode, write_msg_mode, PeerMsg};
 use std::collections::HashMap;
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,8 @@ pub const TARGET_OUTBOUND: usize = 8;
 pub struct SessionHandle {
     pub key: String,
     pub outbound: bool,
+    /// The peer said in its hello that it reads the compact spelling.
+    pub compact: bool,
     writer: Arc<Mutex<TcpStream>>,
 }
 
@@ -34,21 +36,21 @@ impl SessionHandle {
         let mut s = self.writer.lock().map_err(|e| {
             std::io::Error::other(format!("session {} lock poisoned: {e}", self.key))
         })?;
-        write_msg(&mut s, msg)
+        write_msg_mode(&mut s, msg, self.compact)
     }
 
     pub fn send_block(&self, block: &Block) -> std::io::Result<()> {
         let mut s = self.writer.lock().map_err(|e| {
             std::io::Error::other(format!("session {} lock poisoned: {e}", self.key))
         })?;
-        broadcast_block(&mut s, block)
+        broadcast_block_mode(&mut s, block, self.compact)
     }
 
     pub fn send_tx(&self, tx: &Transaction) -> std::io::Result<()> {
         let mut s = self.writer.lock().map_err(|e| {
             std::io::Error::other(format!("session {} lock poisoned: {e}", self.key))
         })?;
-        broadcast_tx(&mut s, tx)
+        broadcast_tx_mode(&mut s, tx, self.compact)
     }
 
     /// Unblock the peer's read loop so the slot frees. Used when a new
@@ -72,10 +74,17 @@ impl SessionPool {
         }
     }
 
-    pub fn insert(&self, key: String, stream: TcpStream, outbound: bool) -> SessionHandle {
+    pub fn insert(
+        &self,
+        key: String,
+        stream: TcpStream,
+        outbound: bool,
+        compact: bool,
+    ) -> SessionHandle {
         let handle = SessionHandle {
             key: key.clone(),
             outbound,
+            compact,
             writer: Arc::new(Mutex::new(stream)),
         };
         if let Ok(mut g) = self.inner.lock() {
@@ -276,7 +285,7 @@ mod tests {
         let pool = SessionPool::new();
         let (a, _b) = pair();
         assert!(pool.is_empty());
-        pool.insert("seed.example:17891".into(), a, true);
+        pool.insert("seed.example:17891".into(), a, true, false);
         assert_eq!(pool.len(), 1);
         assert!(pool.contains("seed.example:17891"));
         assert_eq!(pool.outbound_count(), 1);
@@ -288,7 +297,7 @@ mod tests {
     fn inbound_sessions_do_not_count_as_outbound() {
         let pool = SessionPool::new();
         let (a, _b) = pair();
-        pool.insert(inbound_key("1.2.3.4:9"), a, false);
+        pool.insert(inbound_key("1.2.3.4:9"), a, false, false);
         assert_eq!(pool.len(), 1);
         assert_eq!(pool.outbound_count(), 0);
         assert!(pool.outbound_keys().is_empty());
@@ -300,8 +309,8 @@ mod tests {
         let (a, _a2) = pair();
         let (b, _b2) = pair();
         let pool = SessionPool::new();
-        pool.insert(outbound_key("10.0.0.1:1"), a, true);
-        pool.insert(inbound_key("10.0.0.2:2"), b, false);
+        pool.insert(outbound_key("10.0.0.1:1"), a, true, false);
+        pool.insert(inbound_key("10.0.0.2:2"), b, false, false);
         let all = pool.all();
         let picked = pick_stem_peer(&all, Some(&outbound_key("10.0.0.1:1"))).unwrap();
         assert_eq!(picked.key, inbound_key("10.0.0.2:2"));
@@ -313,8 +322,8 @@ mod tests {
         let pool = SessionPool::new();
         let (a, _b) = pair();
         let (c, _d) = pair();
-        pool.insert(outbound_key("82.1.2.3:17891"), a, true);
-        pool.insert(inbound_key("82.1.2.3:54321"), c, false);
+        pool.insert(outbound_key("82.1.2.3:17891"), a, true, false);
+        pool.insert(inbound_key("82.1.2.3:54321"), c, false, false);
         assert_eq!(pool.len(), 2);
         pool.remove(&inbound_key("82.1.2.3:54321"));
         assert!(pool.has_outbound_to("82.1.2.3:17891"));
