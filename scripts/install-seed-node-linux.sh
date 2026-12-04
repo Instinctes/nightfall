@@ -46,8 +46,8 @@ BINDIR="/usr/local/bin"
 REPO="https://github.com/Instinctes/nightfall"
 # Bump both together after a reviewed Core release.
 # Refuse a moved or unexpected release tag.
-NIGHTFALL_RELEASE_TAG="v1.1.7"
-NIGHTFALL_RELEASE_SHA="1744f7219ecf0940b28c76b65e82cb5a110ab013"
+NIGHTFALL_RELEASE_TAG="v1.1.9"
+NIGHTFALL_RELEASE_SHA="c9b91790b63d9a8d94b447ce980b14e207000674"
 EXPECTED_GENESIS="061a052d49607ff8f4b306c75d622ebd230cff4ec3a45a6dffc2f7738d4b20de"
 
 die() { printf '\033[31merror:\033[0m %s\n' "$1" >&2; exit 1; }
