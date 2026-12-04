@@ -501,7 +501,8 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
                 Ok(t) => t,
                 Err(e) => return err(format!("tx decode: {e}"), id),
             };
-            match state.lock().unwrap().submit_tx(tx) {
+            // Proofs are verified without the node lock (NF-2026-003).
+            match crate::runtime::submit_tx_unlocked(state, tx) {
                 Ok(txid) => ok(json!({ "txid": txid, "accepted": true }), id),
                 Err(e) => err(e, id),
             }
@@ -647,7 +648,13 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
                         let txs = g
                             .mempool
                             .select_for_block(nightfall_consensus::MAX_TXS_PER_BLOCK - 1);
-                        (g.chain.build_template(m, txs, now_unix()).ok(), true)
+                        (
+                            g.chain
+                                .build_template_filtering(m, txs, now_unix())
+                                .ok()
+                                .map(|(t, _)| t),
+                            true,
+                        )
                     }
                 }
             };
@@ -709,44 +716,106 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
 /// One page of the light-client feed. Shared by `scan_feed` and the
 /// long-lived `scan_subscribe` stream so a phone and a one-shot CLI see
 /// the same shape.
+/// Most outputs one `scan_feed` page carries, and roughly most bytes. A page
+/// always ends on a block boundary and always holds at least one block, so
+/// `scanned_to` stays a resumable cursor; a client simply asks again.
+///
+/// Until 1.1.9 a page was bounded only by its block count (up to 1,024), was
+/// built entirely under the node lock, and cloned every body — range proofs
+/// included — on the way (NF-2026-004).
+const MAX_SCAN_OUTPUTS: usize = 4_096;
+const MAX_SCAN_BYTES: usize = 1 << 20;
+
+struct ScanOutput {
+    height: u64,
+    timestamp: u64,
+    commit: [u8; 32],
+    ephemeral_pk: [u8; 32],
+    output_pk: [u8; 32],
+    view_tag: u8,
+    payload: Vec<u8>,
+    coinbase: bool,
+}
+
 fn scan_feed_snapshot(state: &SharedState, from: u64, limit: usize) -> serde_json::Value {
-    let g = state.lock().unwrap();
-    let blocks = g.chain.blocks_from(from, limit);
-
-    let mut outputs = Vec::new();
-    let mut spent = Vec::new();
+    // Under the lock: copy only the scan fields, within budget.
+    let mut outputs: Vec<ScanOutput> = Vec::new();
+    let mut spent: Vec<[u8; 32]> = Vec::new();
     let mut scanned_to = from;
+    let mut blocks = 0usize;
+    let (tip_height, genesis, pruned, available_from) = {
+        let g = state.lock().unwrap();
+        let chain = &g.chain;
+        if from >= chain.first_height {
+            let skip = (from - chain.first_height) as usize;
+            let mut bytes = 0usize;
+            for block in chain.blocks.iter().skip(skip).take(limit) {
+                let n = block.body.outputs.len();
+                let size: usize = block
+                    .body
+                    .outputs
+                    .iter()
+                    .map(|o| 260 + 2 * o.payload.len())
+                    .sum::<usize>()
+                    + 70 * block.body.inputs.len();
+                if blocks > 0
+                    && (outputs.len() + n > MAX_SCAN_OUTPUTS || bytes + size > MAX_SCAN_BYTES)
+                {
+                    break;
+                }
+                bytes += size;
+                blocks += 1;
+                scanned_to = scanned_to.max(block.header.height.0);
+                spent.extend(block.body.inputs.iter().map(|i| i.commit.0));
+                outputs.extend(block.body.outputs.iter().map(|out| ScanOutput {
+                    height: block.header.height.0,
+                    timestamp: block.header.timestamp_unix,
+                    commit: out.commit.0,
+                    ephemeral_pk: out.ephemeral_pk,
+                    output_pk: out.output_pk,
+                    view_tag: out.view_tag,
+                    payload: out.payload.clone(),
+                    coinbase: out.features.is_coinbase(),
+                }));
+            }
+        }
+        (
+            chain.tip_height().map(|h| h.0),
+            chain.genesis_hash.to_hex(),
+            chain.is_pruned(),
+            chain.first_height,
+        )
+    };
 
-    for block in &blocks {
-        scanned_to = scanned_to.max(block.header.height.0);
-        for input in &block.body.inputs {
-            spent.push(hex::encode(input.commit.0));
-        }
-        for out in &block.body.outputs {
-            outputs.push(json!({
-                "height": block.header.height.0,
-                "timestamp": block.header.timestamp_unix,
-                "commit": hex::encode(out.commit.0),
-                "ephemeral_pk": hex::encode(out.ephemeral_pk),
-                "output_pk": hex::encode(out.output_pk),
-                "view_tag": out.view_tag,
-                "payload": hex::encode(&out.payload),
-                "coinbase": out.features.is_coinbase(),
-            }));
-        }
-    }
+    // Outside the lock: the JSON.
+    let outputs: Vec<serde_json::Value> = outputs
+        .into_iter()
+        .map(|o| {
+            json!({
+                "height": o.height,
+                "timestamp": o.timestamp,
+                "commit": hex::encode(o.commit),
+                "ephemeral_pk": hex::encode(o.ephemeral_pk),
+                "output_pk": hex::encode(o.output_pk),
+                "view_tag": o.view_tag,
+                "payload": hex::encode(&o.payload),
+                "coinbase": o.coinbase,
+            })
+        })
+        .collect();
+    let spent: Vec<String> = spent.into_iter().map(hex::encode).collect();
 
     json!({
         "from": from,
         "scanned_to": scanned_to,
-        "blocks": blocks.len(),
-        "tip_height": g.chain.tip_height().map(|h| h.0),
-        "genesis": g.chain.genesis_hash.to_hex(),
+        "blocks": blocks,
+        "tip_height": tip_height,
+        "genesis": genesis,
         "outputs": outputs,
         "spent": spent,
         "heartbeat": false,
-        "pruned": g.chain.is_pruned(),
-        "available_from": g.chain.first_height,
+        "pruned": pruned,
+        "available_from": available_from,
     })
 }
 

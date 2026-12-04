@@ -524,7 +524,16 @@ fn load_or_create_miner(path: &PathBuf) -> anyhow::Result<WalletKeys> {
         // Owner-only permissions: this file is the private key to every coin
         // the miner ever earns.
         nightfall_storage::write_secret_file(path, &hex::encode(keys.seed))?;
-        println!("wrote new miner seed {} (mode 0600)", path.display());
+        // Only Unix gets a file mode; on Windows the file inherits the data
+        // folder's access list, so say nothing that is not true there.
+        if cfg!(unix) {
+            println!("wrote new miner seed {} (mode 0600)", path.display());
+        } else {
+            println!(
+                "wrote new miner seed {} — keep the data folder private to your account",
+                path.display()
+            );
+        }
         Ok(keys)
     }
 }

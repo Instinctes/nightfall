@@ -409,9 +409,20 @@ impl NonceLog {
 
 // --------------------------------------------------------------- transport ---
 
+/// Bytes of the payload digest a frame carries. 16 since 1.1.9; before that
+/// 6, which made two colliding transfers a few seconds of work (NF-2026-010).
+const DIGEST_BYTES: usize = 16;
+/// What wallets before 1.1.9 send. Still read, so an old device can hand a
+/// transfer to a new one; never sent.
+const LEGACY_DIGEST_BYTES: usize = 6;
+
 /// The digest of a payload, as the frames carry it.
 fn digest_of(payload: &[u8]) -> String {
-    hex::encode(&hash_multi(b"nightfall:air:v1", &[payload]).0[..6])
+    digest_with_len(payload, DIGEST_BYTES)
+}
+
+fn digest_with_len(payload: &[u8], bytes: usize) -> String {
+    hex::encode(&hash_multi(b"nightfall:air:v1", &[payload]).0[..bytes])
 }
 
 /// Cut a payload into frames small enough to photograph.
@@ -478,6 +489,9 @@ impl Reassembler {
             return Err(AirError::UnknownVersion(version));
         }
         let digest = parts.next().ok_or(AirError::BadFrame)?.to_owned();
+        if digest.len() != 2 * DIGEST_BYTES && digest.len() != 2 * LEGACY_DIGEST_BYTES {
+            return Err(AirError::BadFrame);
+        }
         let seq: usize = parse_index(parts.next().ok_or(AirError::BadFrame)?)?;
         let total: usize = parse_index(parts.next().ok_or(AirError::BadFrame)?)?;
         let body =
@@ -534,7 +548,8 @@ impl Reassembler {
             });
         }
         let payload: Vec<u8> = self.parts.values().flatten().copied().collect();
-        if Some(digest_of(&payload)) != self.digest {
+        let want = self.digest.as_deref().unwrap_or_default();
+        if digest_with_len(&payload, want.len() / 2) != want {
             return Err(AirError::DigestMismatch);
         }
         Ok(payload)
@@ -757,6 +772,27 @@ mod tests {
     }
 
     // -------------------------------------------------------------- frames ---
+
+    #[test]
+    fn frames_carry_a_16_byte_digest_and_old_6_byte_frames_still_read() {
+        let payload: Vec<u8> = (0..900u32).map(|i| (i % 97) as u8).collect();
+        let cut = frames(&payload).unwrap();
+        let digest = cut[0].split('|').nth(1).unwrap();
+        assert_eq!(digest.len(), 2 * DIGEST_BYTES);
+
+        // The same transfer as a wallet before 1.1.9 wrote it.
+        let short = digest_with_len(&payload, LEGACY_DIGEST_BYTES);
+        let old: Vec<String> = cut.iter().map(|f| f.replacen(digest, &short, 1)).collect();
+        let mut reader = Reassembler::new();
+        for frame in &old {
+            reader.accept(frame).unwrap();
+        }
+        assert_eq!(reader.finish().unwrap(), payload);
+
+        // Any other length is not a digest at all.
+        let odd = cut[0].replacen(digest, &digest[..20], 1);
+        assert!(Reassembler::new().accept(&odd).is_err());
+    }
 
     #[test]
     fn frames_go_back_together_in_any_order() {

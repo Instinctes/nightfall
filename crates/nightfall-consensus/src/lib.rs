@@ -45,6 +45,83 @@ pub fn reorg_rewind(our_hashes: &[Hash256], candidate: &[Block]) -> usize {
 /// Cap on transactions per block.
 pub const MAX_TXS_PER_BLOCK: usize = 512;
 
+/// Most JSON bytes the transactions of one block may take on the wire.
+///
+/// A block travels as one P2P message, capped at `MAX_MESSAGE_BYTES` (4 MiB).
+/// The ledger's count limits allow a block several times larger than that,
+/// because the wire spells every byte array out as decimal numbers. A miner
+/// that built such a block could apply it but never send it — it would mine
+/// on alone. The builder therefore keeps a byte budget as well as the count
+/// limits; the remaining megabyte covers the header, the coinbase and the
+/// message envelope.
+pub const BLOCK_WIRE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
+
+/// What `fit_for_block` made of a candidate list.
+#[derive(Debug, Default)]
+pub struct BlockFit {
+    /// Fit together, in the order given.
+    pub fit: Vec<Transaction>,
+    /// Did not fit this block; may fit the next one. Stay in the mempool.
+    pub deferred: Vec<Transaction>,
+    /// Can never be in any block (too large on its own). Evict.
+    pub never: Vec<Transaction>,
+}
+
+/// Choose, in the order given, the transactions that fit one block together.
+///
+/// The ledger validates a block as one aggregate, so transactions that are
+/// each valid can still be invalid together: too many inputs, outputs or
+/// kernels in total, more bytes than one wire message carries, or the same
+/// output commitment twice. Selecting only by count let a handful of such
+/// transactions make every template fail — and the fallback mined empty
+/// blocks forever while the transactions stayed in every mempool. This keeps
+/// the first that fit and defers the rest to later blocks.
+pub fn fit_for_block(txs: Vec<Transaction>) -> BlockFit {
+    use nightfall_ledger::{MAX_BLOCK_INPUTS, MAX_BLOCK_KERNELS, MAX_BLOCK_OUTPUTS};
+    // The coinbase brings one output and one kernel of its own.
+    let (max_in, max_out, max_kern) = (
+        MAX_BLOCK_INPUTS,
+        MAX_BLOCK_OUTPUTS - 1,
+        MAX_BLOCK_KERNELS - 1,
+    );
+    let mut out = BlockFit::default();
+    let (mut n_in, mut n_out, mut n_kern, mut bytes) = (0usize, 0usize, 0usize, 0usize);
+    let mut inputs = std::collections::HashSet::new();
+    let mut outputs = std::collections::HashSet::new();
+    for tx in txs {
+        let size = serde_json::to_vec(&tx)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        let alone_fits = tx.inputs.len() <= max_in
+            && tx.outputs.len() <= max_out
+            && tx.kernels.len() <= max_kern
+            && size <= BLOCK_WIRE_BUDGET_BYTES;
+        if !alone_fits {
+            out.never.push(tx);
+            continue;
+        }
+        let fits = out.fit.len() < MAX_TXS_PER_BLOCK - 1
+            && n_in + tx.inputs.len() <= max_in
+            && n_out + tx.outputs.len() <= max_out
+            && n_kern + tx.kernels.len() <= max_kern
+            && bytes.saturating_add(size) <= BLOCK_WIRE_BUDGET_BYTES
+            && tx.inputs.iter().all(|i| !inputs.contains(&i.commit.0))
+            && tx.outputs.iter().all(|o| !outputs.contains(&o.commit.0));
+        if !fits {
+            out.deferred.push(tx);
+            continue;
+        }
+        n_in += tx.inputs.len();
+        n_out += tx.outputs.len();
+        n_kern += tx.kernels.len();
+        bytes += size;
+        inputs.extend(tx.inputs.iter().map(|i| i.commit.0));
+        outputs.extend(tx.outputs.iter().map(|o| o.commit.0));
+        out.fit.push(tx);
+    }
+    out
+}
+
 /// How many full block bodies a pruned node keeps.
 ///
 /// Equal to [`MAX_REORG_DEPTH`]: any reorg the node is willing to adopt
@@ -214,6 +291,11 @@ impl PowVerdict {
             params: hasher.params(),
             valid: meets_difficulty(hash, block.header.difficulty),
         }
+    }
+
+    /// Whether the hash met the block's stated difficulty.
+    pub fn is_valid(&self) -> bool {
+        self.valid
     }
 
     /// The recorded answer, if this verdict is about exactly this block.
@@ -653,8 +735,17 @@ impl Chain {
         // The crate also compiles to wasm32 and carries no logging dependency,
         // so the failure is swallowed here and the node logs what was dropped
         // using the list this returns.
+        // Only what fits one block together is offered at all; the rest
+        // waits for the next block. What can never fit is evicted.
+        let BlockFit {
+            fit: extra_txs,
+            never,
+            ..
+        } = fit_for_block(extra_txs);
+        let mut dropped: Vec<String> = never.iter().map(|t| t.txid().to_hex()).collect();
+
         if let Ok(t) = self.build_template(miner, extra_txs.clone(), timestamp_unix) {
-            return Ok((t, Vec::new()));
+            return Ok((t, dropped));
         }
 
         // Test each candidate on its own against the current ledger. A
@@ -663,7 +754,6 @@ impl Chain {
         let height = self.next_height();
         let ctx = self.proof_ctx();
         let mut keep = Vec::with_capacity(extra_txs.len());
-        let mut dropped = Vec::new();
         for tx in extra_txs {
             match self.ledger.check_tx_acceptable(&tx, height, ctx) {
                 Ok(()) => keep.push(tx),
@@ -671,10 +761,31 @@ impl Chain {
             }
         }
 
-        // If the remainder still will not build, mine an empty block rather
-        // than mine nothing. A block with only its coinbase is a perfectly
-        // good block; a miner that refuses to produce one is simply off.
-        match self.build_template(miner, keep, timestamp_unix) {
+        if let Ok(t) = self.build_template(miner, keep.clone(), timestamp_unix) {
+            return Ok((t, dropped));
+        }
+
+        // Every candidate is fine on its own and they still will not build
+        // together. Add them one at a time and drop the one that breaks the
+        // block, so no combination can keep the mempool stuck. Bounded: each
+        // step re-verifies the block, so only the first few are tried here
+        // and the rest wait for the next template.
+        const INCREMENTAL: usize = 32;
+        let mut chosen: Vec<Transaction> = Vec::new();
+        for tx in keep.into_iter().take(INCREMENTAL) {
+            let mut trial = chosen.clone();
+            trial.push(tx.clone());
+            if self.build_template(miner, trial, timestamp_unix).is_ok() {
+                chosen.push(tx);
+            } else {
+                dropped.push(tx.txid().to_hex());
+            }
+        }
+
+        // If even that will not build, mine an empty block rather than mine
+        // nothing. A block with only its coinbase is a perfectly good block;
+        // a miner that refuses to produce one is simply off.
+        match self.build_template(miner, chosen, timestamp_unix) {
             Ok(t) => Ok((t, dropped)),
             Err(_) => self
                 .build_template(miner, Vec::new(), timestamp_unix)
@@ -1620,6 +1731,21 @@ impl Chain {
             .check_tx_acceptable(tx, self.next_height(), self.proof_ctx())
     }
 
+    /// What a transaction's stateless rules are checked against right now:
+    /// the network's proof context and whether the binding rules are in
+    /// force for the next block. Lets a node verify proofs without its lock.
+    pub fn tx_stateless_params(&self) -> (&'static [u8], bool) {
+        (self.proof_ctx(), self.binding_active_at(self.next_height()))
+    }
+
+    /// The state half of admission, for a transaction whose stateless rules
+    /// passed against [`tx_stateless_params`](Self::tx_stateless_params).
+    pub fn precheck_tx_state(&self, tx: &Transaction) -> Result<(), ConsensusError> {
+        self.ledger
+            .check_tx_state(tx, self.next_height())
+            .map_err(|e| ConsensusError::Ledger(e.to_string()))
+    }
+
     /// Re-verify the global supply invariant.
     pub fn verify_supply(&self) -> Result<(), ConsensusError> {
         self.ledger
@@ -1642,6 +1768,12 @@ pub enum InsertOutcome {
     Full,
 }
 
+/// A generous estimate of a transaction's size, without serializing it.
+/// Dominated by range proofs; byte arrays travel as decimal numbers.
+pub fn approx_tx_bytes(tx: &Transaction) -> usize {
+    512 + tx.outputs.len() * 3_400 + tx.inputs.len() * 700 + tx.kernels.len() * 900
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Mempool {
     pub txs: HashMap<String, Transaction>,
@@ -1653,6 +1785,16 @@ impl Mempool {
     /// Cap on mempool entries — an unbounded map is a trivial memory exhaustion
     /// vector for any peer.
     pub const MAX_ENTRIES: usize = 10_000;
+
+    /// Cap on what the held transactions weigh. The entry cap alone allowed
+    /// 10,000 transactions of 512 outputs each — gigabytes — from anyone with
+    /// enough small outputs to spend.
+    pub const MAX_BYTES: usize = 256 * 1024 * 1024;
+
+    /// Approximate memory and wire weight of everything held.
+    pub fn approx_bytes(&self) -> usize {
+        self.txs.values().map(approx_tx_bytes).sum()
+    }
 
     /// How long a transaction may wait for a block before this node forgets it.
     ///
@@ -1677,12 +1819,16 @@ impl Mempool {
     /// binding fields after an older relay dropped them: same legacy txid,
     /// strictly more complete.
     pub fn insert_checked(&mut self, tx: Transaction, now_unix: u64) -> InsertOutcome {
-        if self.txs.len() >= Self::MAX_ENTRIES {
+        if self.txs.len() >= Self::MAX_ENTRIES
+            || self.approx_bytes() + approx_tx_bytes(&tx) > Self::MAX_BYTES
+        {
             // Full is usually not "too much traffic", it is "too many corpses".
             // Sweep before refusing, so a long-running node heals itself
             // instead of quietly going deaf.
             self.expire(now_unix);
-            if self.txs.len() >= Self::MAX_ENTRIES {
+            if self.txs.len() >= Self::MAX_ENTRIES
+                || self.approx_bytes() + approx_tx_bytes(&tx) > Self::MAX_BYTES
+            {
                 return InsertOutcome::Full;
             }
         }
