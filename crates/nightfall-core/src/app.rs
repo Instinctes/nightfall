@@ -535,12 +535,28 @@ impl App {
     fn start_node(&mut self) {
         // This check runs before NodeHandle starts asynchronous replay. A
         // failed legacy load must not leave Core's Resync button stranded.
-        if nightfall_storage::ChainStore::new(&self.datadir)
-            .legacy_pruned_recovery_required(self.network)
-        {
-            self.legacy_pruned_required = true;
-            self.status_error = Some("Legacy pruned 1.1.x chain needs a backed-up resync".into());
-            return;
+        let store = nightfall_storage::ChainStore::new(&self.datadir);
+
+        if store.legacy_pruned_recovery_required(self.network) {
+            let migrated = if self.data_lock.is_some()
+                && store.legacy_pruned_migration_candidate(self.network)
+            {
+                match store.load_or_new(self.network) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        tracing::warn!("Legacy pruned migration refused: {error:#}");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+
+            if !migrated {
+                self.legacy_pruned_required = true;
+                self.status_error = Some("Legacy pruned chain needs a backed-up resync".into());
+                return;
+            }
         }
         self.legacy_pruned_required = false;
         self.status_error = None;
@@ -837,7 +853,7 @@ impl App {
         );
     }
 
-    /// Fetch the published chain archive and continue from it.
+    /// Back up legacy chain state and preserve the wallet.
     pub fn recover_legacy_pruned(&mut self, ctx: &egui::Context) {
         if !self.legacy_pruned_required
             || !self.legacy_pruned_confirm
@@ -923,6 +939,8 @@ impl App {
         }
     }
 
+    ///
+    /// Fetch the published chain archive and continue from it.
     ///
     /// Runs on its own thread and reports through `self.fast_start`. The
     /// node keeps syncing from peers meanwhile and decides for itself whether
@@ -2377,7 +2395,7 @@ impl eframe::App for App {
                                         ui.add_space(10.0);
 
                                         ui.label(
-                                            "A 1.1.x pruned chain lacks authenticated seals.                                              Its deleted bodies cannot be rechecked. Core can                                              move only chain state into a journaled recovery                                              backup and start a fresh verified resync. Wallet                                              keys and history are preserved. No unverified                                              seals will be created."
+                                            "This pruned chain cannot be migrated safely. Core can back up its chain state and start a verified resync. Wallet keys and history are preserved."
                                         );
 
                                         if self.legacy_pruned_busy {
@@ -2386,7 +2404,7 @@ impl eframe::App for App {
                                         } else if self.legacy_pruned_confirm {
                                             ui.label(
                                                 RichText::new(
-                                                    "The original chain will be backed up;                                                      it will not be deleted. Continue?"
+                                                    "The original chain will be backed up; it will not be deleted. Continue?"
                                                 ).color(WARN)
                                             );
 

@@ -256,6 +256,86 @@ impl ChainStore {
         id
     }
 
+    /// Recognise an actual pre-seal 1.1.x pruned record.
+    ///
+    /// The original local installation identity and file
+    /// lengths are its trust boundary. Deleted bodies
+    /// cannot be authenticated retrospectively.
+    ///
+    /// This check is read-only. Publication happens only
+    /// after successful replay and supply verification.
+    pub fn legacy_pruned_migration_candidate(&self, network: NetworkId) -> bool {
+        if self.refuse_if_interrupted_recovery().is_err() || self.checkpoint_counts_unknown() {
+            return false;
+        }
+
+        let Ok(raw) = fs::read(self.meta_path()) else {
+            return false;
+        };
+
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return false;
+        };
+
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+
+        // Only genuinely old records are eligible.
+        // Partial, empty or damaged newer seals are not.
+        if object.contains_key("validated_horizon_fingerprint")
+            || object.contains_key("validated_headers_fingerprint")
+        {
+            return false;
+        }
+
+        let Ok(meta) = serde_json::from_slice::<ChainMeta>(&raw) else {
+            return false;
+        };
+
+        let Ok(genesis) = Chain::new_fair(network) else {
+            return false;
+        };
+
+        if meta.network != network
+            || meta.genesis_hash != genesis.genesis_hash.to_hex()
+            || meta.protocol_version != nightfall_types::PROTOCOL_VERSION
+            || !meta.pruned
+            || meta.first_height == 0
+            || meta.block_count <= meta.first_height
+            || meta.validated_tip.is_empty()
+            || meta.validated_by.is_empty()
+        {
+            return false;
+        }
+
+        let Ok(id) = fs::read_to_string(self.dir.join("install-id")) else {
+            return false;
+        };
+
+        if id.trim().is_empty() || meta.validated_by != id.trim() {
+            return false;
+        }
+
+        let files = [
+            (self.blocks_path(), meta.validated_bytes),
+            (self.horizon_path(), meta.validated_horizon_bytes),
+            (self.headers_path(), meta.validated_headers_bytes),
+        ];
+
+        files.into_iter().all(|(path, expected)| {
+            if expected == 0 {
+                return false;
+            }
+
+            let Ok(info) = fs::symlink_metadata(&path) else {
+                return false;
+            };
+
+            info.file_type().is_file() && info.len() == expected && File::open(path).is_ok()
+        })
+    }
+
     fn write_meta(&self, chain: &Chain) -> anyhow::Result<()> {
         let validated_bytes = fs::metadata(self.blocks_path())
             .map(|m| m.len())
@@ -331,7 +411,11 @@ impl ChainStore {
         // our own past work. This is the line that makes a downloadable
         // chain archive safe: ship the blocks, and the receiving node still
         // checks every one of them.
-        if m.validated_by.is_empty() || m.validated_by != self.install_id() {
+        let Ok(install_id) = fs::read_to_string(self.dir.join("install-id")) else {
+            return false;
+        };
+
+        if m.validated_by.is_empty() || m.validated_by != install_id.trim() {
             return false;
         }
         if !self.blocks_path().exists() {
@@ -1257,13 +1341,12 @@ impl ChainStore {
             .as_ref()
             .map(|m| m.pruned || m.first_height > 0)
             .unwrap_or(false);
-        let trusted = self.is_own_file_trusted();
+        let migrate_legacy = pruned && self.legacy_pruned_migration_candidate(network);
+        let trusted = (self.is_own_file_trusted()) || migrate_legacy;
 
         if pruned && !trusted {
             anyhow::bail!(
-                "pruned datadir failed the validation record — the dropped \
-                 bodies cannot be re-checked. Resync the chain (Settings → \
-                 Resync chain, keep wallet) or copy an archive blocks.jsonl"
+                "pruned datadir failed the validation record. Stop the node and use nightfall-nodekit upgrade-pruned --datadir PATH --force. In Core, use the legacy pruned recovery confirmation when offered. Keep the wallet and the recovery backup."
             );
         }
 
@@ -1385,6 +1468,55 @@ impl ChainStore {
             anyhow::bail!(
                 "pruned chain rebuilt to {} blocks, meta says {expected}",
                 chain.block_count()
+            );
+        }
+
+        if migrate_legacy {
+            anyhow::ensure!(
+                self.legacy_pruned_migration_candidate(network),
+                "legacy migration eligibility changed during replay"
+            );
+
+            let headers = load_jsonl_headers(&self.headers_path())?;
+
+            anyhow::ensure!(
+                compact_headers_fingerprint(&headers)
+                    == compact_headers_fingerprint(&chain.headers),
+                "legacy compact headers differ after replay"
+            );
+
+            let disk_horizon = load_horizon_file(&self.horizon_path())?
+                .with_binding_height(network.binding_fork_height());
+
+            let horizon = chain
+                .horizon
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("legacy horizon missing after replay"))?;
+
+            anyhow::ensure!(
+                state_fingerprint(&disk_horizon) == state_fingerprint(horizon),
+                "legacy horizon differs after replay"
+            );
+
+            // Never follow an unexpected staging symlink.
+            anyhow::ensure!(
+                matches!(
+                    fs::symlink_metadata(
+                        self.dir.join("chain-meta.json.tmp")
+                    ),
+                    Err(e) if e.kind()
+                        == std::io::ErrorKind::NotFound
+                ),
+                "legacy migration metadata staging path already exists"
+            );
+
+            // The existing durable metadata writer publishes
+            // both seals atomically. No chain files are rewritten.
+            self.write_meta(&chain)?;
+
+            tracing::info!(
+                blocks = chain.block_count(),
+                "Migrated local 1.1.x pruned validation record in place; historical local trust retained"
             );
         }
 
@@ -2320,22 +2452,26 @@ mod tests {
     }
 
     #[test]
-    fn legacy_pruned_validation_record_fails_closed_without_seals() {
+    fn legacy_pruned_validation_record_migrates_local_state_once() {
         use nightfall_crypto::WalletKeys;
 
-        let unique = SystemTime::now()
+        let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+
         let dir = std::env::temp_dir().join(format!(
-            "nf-prune-seal-legacy-{}-{unique}",
+            "nf-legacy-migration-{}-{stamp}",
             std::process::id()
         ));
+
         fs::create_dir_all(&dir).unwrap();
 
+        let network = NetworkId::Devnet;
         let store = ChainStore::new(&dir);
         let miner = WalletKeys::generate().address();
-        let mut chain = Chain::new_fair(NetworkId::Devnet).unwrap();
+
+        let mut chain = Chain::new_fair(network).unwrap();
 
         for i in 0..12u64 {
             chain
@@ -2345,46 +2481,128 @@ mod tests {
 
         chain.prune_keep(4).unwrap();
         store.save(&chain).unwrap();
+
         assert!(store.is_own_file_trusted());
 
-        let meta_path = store.meta_path();
-        let mut meta: serde_json::Value =
-            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        let path = store.meta_path();
 
-        let object = meta.as_object_mut().unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+
+        let object = legacy.as_object_mut().unwrap();
+
         object.remove("validated_horizon_fingerprint");
         object.remove("validated_headers_fingerprint");
 
-        fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
-
-        // Upgrading an old pruned installation must never reseal remaining
-        // data it cannot independently authenticate.
-        let original_meta = fs::read(&meta_path).unwrap();
         let original_horizon = fs::read(store.horizon_path()).unwrap();
+
         let original_headers = fs::read(store.headers_path()).unwrap();
-        let original_bodies = fs::read(store.blocks_path()).unwrap();
 
-        assert!(
-            !store.is_own_file_trusted(),
-            "pruned metadata without semantic seals must fail closed"
+        let original_blocks = fs::read(store.blocks_path()).unwrap();
+
+        let id_path = dir.join("install-id");
+        let original_id = fs::read(&id_path).unwrap();
+
+        let invalid = [
+            ("validated_by", serde_json::json!("foreign-installation")),
+            ("validated_bytes", serde_json::json!(1)),
+            ("validated_horizon_bytes", serde_json::json!(1)),
+            ("validated_headers_bytes", serde_json::json!(1)),
+            ("validated_horizon_fingerprint", serde_json::json!("")),
+            ("validated_headers_fingerprint", serde_json::json!("")),
+        ];
+
+        for (key, value) in invalid {
+            let mut damaged = legacy.clone();
+            damaged[key] = value;
+
+            let bytes = serde_json::to_vec_pretty(&damaged).unwrap();
+
+            fs::write(&path, &bytes).unwrap();
+
+            assert!(!store.legacy_pruned_migration_candidate(network), "{key}");
+
+            assert!(store.load_or_new(network).is_err());
+
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+
+            assert_eq!(fs::read(store.horizon_path()).unwrap(), original_horizon);
+
+            assert_eq!(fs::read(store.headers_path()).unwrap(), original_headers);
+
+            assert_eq!(fs::read(store.blocks_path()).unwrap(), original_blocks);
+        }
+
+        let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+
+        fs::write(&path, &bytes).unwrap();
+
+        // Missing identity must not be silently recreated.
+
+        fs::remove_file(&id_path).unwrap();
+
+        assert!(!store.legacy_pruned_migration_candidate(network));
+        assert!(store.load_or_new(network).is_err());
+        assert!(!id_path.exists());
+
+        fs::write(&id_path, &original_id).unwrap();
+
+        // Failed metadata publication must preserve old state.
+
+        let staging = dir.join("chain-meta.json.tmp");
+
+        fs::create_dir(&staging).unwrap();
+
+        assert!(store.load_or_new(network).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        fs::remove_dir(&staging).unwrap();
+
+        // Genuine migration must preserve the wallet and chain.
+
+        let wallet = dir.join("wallet");
+        fs::create_dir_all(&wallet).unwrap();
+
+        fs::write(wallet.join("sentinel"), b"wallet must survive").unwrap();
+
+        assert!(store.legacy_pruned_migration_candidate(network));
+
+        let restored = store.load_or_new(network).unwrap();
+
+        assert_eq!(restored.tip_hash(), chain.tip_hash());
+        assert_eq!(restored.block_count(), chain.block_count());
+        assert_eq!(restored.first_height, chain.first_height);
+        assert_eq!(restored.total_work, chain.total_work);
+
+        assert_eq!(restored.ledger.utxo_root(), chain.ledger.utxo_root());
+
+        assert_eq!(restored.ledger.kernel_sum(), chain.ledger.kernel_sum());
+
+        restored.verify_supply().unwrap();
+
+        assert_eq!(fs::read(&id_path).unwrap(), original_id);
+
+        assert_eq!(
+            fs::read(wallet.join("sentinel")).unwrap(),
+            b"wallet must survive"
         );
 
-        let err = store
-            .load_or_new(NetworkId::Devnet)
-            .unwrap_err()
-            .to_string();
-
-        assert!(
-            err.contains("pruned datadir failed the validation record"),
-            "got: {err}"
-        );
-
-        assert_eq!(fs::read(&meta_path).unwrap(), original_meta);
         assert_eq!(fs::read(store.horizon_path()).unwrap(), original_horizon);
-        assert_eq!(fs::read(store.headers_path()).unwrap(), original_headers);
-        assert_eq!(fs::read(store.blocks_path()).unwrap(), original_bodies);
 
-        fs::remove_dir_all(&dir).ok();
+        assert_eq!(fs::read(store.headers_path()).unwrap(), original_headers);
+
+        assert_eq!(fs::read(store.blocks_path()).unwrap(), original_blocks);
+
+        assert!(store.is_own_file_trusted());
+        assert!(!store.legacy_pruned_migration_candidate(network));
+
+        let sealed = fs::read(&path).unwrap();
+        let restarted = store.load_or_new(network).unwrap();
+
+        assert_eq!(restarted.tip_hash(), restored.tip_hash());
+        assert_eq!(fs::read(&path).unwrap(), sealed);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
