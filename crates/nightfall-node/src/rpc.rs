@@ -375,83 +375,83 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
             } else {
                 chain.tip_height().map(|h| h.0).unwrap_or(0)
             };
-            // What the rest of the network is running, counted by version.
-            // During an incident this is the first thing worth knowing, and it
-            // used to be unanswerable from anywhere: the handshake carried an
-            // agent string that the node received and discarded.
-            ok(
-                json!({
-                    "network": chain.network.as_str(),
-                    "protocol_version": nightfall_types::PROTOCOL_VERSION,
-                    "blocks": blocks,
-                    "tip_height": tip_height,
-                    "tip": tip,
-                    "genesis": chain.genesis_hash.to_hex(),
-                    "difficulty": chain.next_difficulty(),
-                    "total_work": chain.total_work.to_string(),
-                    "minted": chain.ledger.supply.total_minted_darks,
-                    "burned_fees": chain.ledger.supply.total_burned_darks,
-                    "circulating": chain.ledger.supply.circulating(),
-                    "utxos": chain.ledger.utxos.len(),
-                    "kernels": chain.ledger.kernels.count,
-                    "utxo_root": chain.ledger.utxo_root().to_hex(),
-                    "supply_invariant_ok": supply_ok,
-                    "mempool": g.mempool.len(),
-                    "peers": g.sessions.len(),
-                    "known_peers": g.peer_addrs.len(),
-                    "live_peers": g.sessions.len(),
-                    "wire_version": nightfall_types::WIRE_VERSION,
-                    "peer_versions": peer_versions,
-                    "reachable_nodes": reachable_nodes,
-                    "max_supply": MAX_SUPPLY_NIGHT,
-                    "ticker": TICKER,
-                    "tor_proxy": g.proxy.is_some()
-                        && g.last_tor_ok.load(std::sync::atomic::Ordering::Relaxed),
-                    "dandelion": true,
-                    "loading": loading,
-                    "last_dial_error": g.last_dial_error,
-                    // Headless miners poll this. The GUI already had the
-                    // same three numbers via StatusSnap; leaving them off
-                    // the RPC meant a nightfalld box had no official way
-                    // to see whether it was hashing.
-                    "mining": g.mining_enabled.load(Ordering::SeqCst),
-                    "hashes_total": g.hashes_total.load(Ordering::Relaxed),
-                    "blocks_found": g.blocks_found.load(Ordering::Relaxed),
-                    "tip_time": if loading {
-                        0
-                    } else {
-                        chain
-                            .headers
-                            .last()
-                            .map(|h| h.timestamp_unix)
-                            .or_else(|| {
-                                chain.blocks.last().map(|b| b.header.timestamp_unix)
-                            })
-                            .unwrap_or(0)
-                    },
-                    "stalled_on_fork": g.stalled_on_fork.load(Ordering::SeqCst),
-                    "reorg_in_flight": g.reorg_in_flight.load(Ordering::SeqCst),
-                    "best_peer_height": g.best_peer_height,
-                    "fork_rewind": g.fork_rewind.load(Ordering::Relaxed),
-                    "hashrate": if g.mining_enabled.load(Ordering::SeqCst) {
-                        g.hashrate_hps.load(Ordering::Relaxed)
-                    } else {
-                        0
-                    },
-                    "mining_threads": g.mining_threads.load(Ordering::Relaxed),
-                    // Why a switched-on miner is producing nothing. Until
-                    // 0.8.4 "mining: true, hashrate: 0" had three different
-                    // causes and looked the same from outside.
-                    "mining_idle": match g.mining_idle_reason.load(Ordering::Relaxed) {
-                        1 => "waiting for network synchronization",
-                        2 => "no template",
-                        _ => "",
-                    },
-                    "pruned": chain.is_pruned(),
-                    "prune_height": chain.first_height,
-                }),
-                id,
-            )
+            // Keep the historical counters outside the large JSON macro so
+            // expanding status stays below the compiler's recursion limit.
+            let counts_known = !g.store.checkpoint_counts_unknown();
+            let kernels = counts_known.then_some(chain.ledger.kernels.count);
+            let tx_count = counts_known.then_some(chain.ledger.tx_count);
+            let mut status = json!({
+                "network": chain.network.as_str(),
+                "protocol_version": nightfall_types::PROTOCOL_VERSION,
+                "blocks": blocks,
+                "tip_height": tip_height,
+                "tip": tip,
+                "genesis": chain.genesis_hash.to_hex(),
+                "difficulty": chain.next_difficulty(),
+                "total_work": chain.total_work.to_string(),
+                "minted": chain.ledger.supply.total_minted_darks,
+                "burned_fees": chain.ledger.supply.total_burned_darks,
+                "circulating": chain.ledger.supply.circulating(),
+                "utxos": chain.ledger.utxos.len(),
+                "utxo_root": chain.ledger.utxo_root().to_hex(),
+                "supply_invariant_ok": supply_ok,
+                "mempool": g.mempool.len(),
+                "peers": g.sessions.len(),
+                "known_peers": g.peer_addrs.len(),
+                "live_peers": g.sessions.len(),
+                "wire_version": nightfall_types::WIRE_VERSION,
+                "peer_versions": peer_versions,
+                "max_supply": MAX_SUPPLY_NIGHT,
+                "ticker": TICKER,
+                "tor_proxy": g.proxy.is_some()
+                    && g.last_tor_ok.load(std::sync::atomic::Ordering::Relaxed),
+                "dandelion": true,
+                "loading": loading,
+                "last_dial_error": g.last_dial_error,
+                // Headless miners poll this. The GUI already had the
+                // same three numbers via StatusSnap; leaving them off
+                // the RPC meant a nightfalld box had no official way
+                // to see whether it was hashing.
+                "mining": g.mining_enabled.load(Ordering::SeqCst),
+                "hashes_total": g.hashes_total.load(Ordering::Relaxed),
+                "blocks_found": g.blocks_found.load(Ordering::Relaxed),
+                "tip_time": if loading {
+                    0
+                } else {
+                    chain
+                        .headers
+                        .last()
+                        .map(|h| h.timestamp_unix)
+                        .or_else(|| {
+                            chain.blocks.last().map(|b| b.header.timestamp_unix)
+                        })
+                        .unwrap_or(0)
+                },
+                "stalled_on_fork": g.stalled_on_fork.load(Ordering::SeqCst),
+                "reorg_in_flight": g.reorg_in_flight.load(Ordering::SeqCst),
+                "best_peer_height": g.best_peer_height,
+                "fork_rewind": g.fork_rewind.load(Ordering::Relaxed),
+                "hashrate": if g.mining_enabled.load(Ordering::SeqCst) {
+                    g.hashrate_hps.load(Ordering::Relaxed)
+                } else {
+                    0
+                },
+                "mining_threads": g.mining_threads.load(Ordering::Relaxed),
+                // Why a switched-on miner is producing nothing. Until
+                // 0.8.4 "mining: true, hashrate: 0" had three different
+                // causes and looked the same from outside.
+                "mining_idle": match g.mining_idle_reason.load(Ordering::Relaxed) {
+                    1 => "waiting for network synchronization",
+                    2 => "no template",
+                    _ => "",
+                },
+                "pruned": chain.is_pruned(),
+                "prune_height": chain.first_height,
+            });
+            status["reachable_nodes"] = json!(reachable_nodes);
+            status["kernels"] = json!(kernels);
+            status["tx_count"] = json!(tx_count);
+            ok(status, id)
         }
 
         "peers" => {
