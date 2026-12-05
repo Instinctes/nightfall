@@ -8,7 +8,9 @@ use std::sync::Mutex;
 
 uniffi::setup_scaffolding!();
 
-pub const DEFAULT_NODE: &str = "http://seed.nightfallcoin.org:17888";
+/// TLS from the phone to the seed (audit R10). The plain `:17888` port stays
+/// open for older builds.
+pub const DEFAULT_NODE: &str = "https://seed.nightfallcoin.org";
 const SEED_FILE: &str = "mobile.seed";
 const MATURITY: u64 = 1_440;
 const DEFAULT_FEE_DARKS: u64 = DARKS_PER_NIGHT / 1_000;
@@ -100,22 +102,153 @@ fn post_json(url: &str, body: &serde_json::Value) -> Result<ureq::Response, Mobi
         .map_err(MobileError::from)
 }
 
+/// Longest reply the app reads from a node. Scan pages are bounded far
+/// below this by the node; a broken or hostile node can no longer make the
+/// phone buffer an endless body (audit R13).
+const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Why a call failed: the node said no, or the node was never heard.
+enum RpcFailure {
+    Refused(String),
+    Unreachable(MobileError),
+}
+
+impl From<RpcFailure> for MobileError {
+    fn from(e: RpcFailure) -> Self {
+        match e {
+            RpcFailure::Refused(msg) => MobileError::Failed { msg },
+            RpcFailure::Unreachable(e) => e,
+        }
+    }
+}
+
 fn rpc(
     node: &str,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, MobileError> {
+    rpc_call(node, method, params).map_err(MobileError::from)
+}
+
+fn rpc_call(
+    node: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcFailure> {
     let url = node.trim_end_matches('/');
     let body = json!({ "method": method, "params": params, "id": 1 });
     let resp = match post_json(url, &body) {
         Ok(r) => r,
-        Err(_) => post_json(&format!("{url}/rpc"), &body)?,
+        Err(_) => post_json(&format!("{url}/rpc"), &body).map_err(RpcFailure::Unreachable)?,
     };
-    let v: serde_json::Value = resp.into_json().map_err(MobileError::from)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(resp.into_reader(), MAX_REPLY_BYTES + 1),
+        &mut bytes,
+    )
+    .map_err(|e| RpcFailure::Unreachable(MobileError::from(e)))?;
+    if bytes.len() as u64 > MAX_REPLY_BYTES {
+        return Err(RpcFailure::Unreachable(MobileError::Failed {
+            msg: "node reply is too large".into(),
+        }));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        RpcFailure::Unreachable(MobileError::Failed {
+            msg: format!("node: {e}"),
+        })
+    })?;
     if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-        return Err(MobileError::Failed { msg: e.to_string() });
+        return Err(RpcFailure::Refused(e.to_string()));
     }
     Ok(v.get("result").cloned().unwrap_or(v))
+}
+
+/// One scan page read the way the browser wallet reads it: headers, the
+/// feed, the headers again, so the page is continuous and unchanged across
+/// the read, and its first and last block hash anchor it (audit R12).
+struct AnchoredPage {
+    page: MobileScanPage,
+    from_hash: String,
+    scanned_hash: String,
+}
+
+fn header_list(reply: &serde_json::Value) -> Result<Vec<(u64, String, String)>, MobileError> {
+    let rows = reply
+        .get("headers")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| malformed_scan("missing headers"))?;
+    rows.iter()
+        .map(|h| {
+            let height = h.get("height").and_then(|v| v.as_u64());
+            let hash = h.get("hash").and_then(|v| v.as_str());
+            let prev = h.get("prev_hash").and_then(|v| v.as_str());
+            match (height, hash, prev) {
+                (Some(height), Some(hash), Some(prev)) if hash.len() == 64 && prev.len() == 64 => {
+                    Ok((height, hash.to_owned(), prev.to_owned()))
+                }
+                _ => Err(malformed_scan("malformed header")),
+            }
+        })
+        .collect()
+}
+
+fn anchored_page(node: &str, from: u64) -> Result<Option<AnchoredPage>, MobileError> {
+    let before = rpc(
+        node,
+        "get_headers",
+        json!({ "from": from, "limit": MOBILE_SCAN_LIMIT }),
+    )?;
+    if before
+        .get("first_height")
+        .and_then(|v| v.as_u64())
+        .is_some_and(|first| first > from)
+    {
+        return Err(malformed_scan("node cannot serve requested history"));
+    }
+    let headers = header_list(&before)?;
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    if headers.len() as u64 > MOBILE_SCAN_LIMIT {
+        return Err(malformed_scan("too many headers"));
+    }
+    for (i, (height, _, prev)) in headers.iter().enumerate() {
+        if *height != from + i as u64 || (i > 0 && *prev != headers[i - 1].1) {
+            return Err(malformed_scan("discontinuous block history"));
+        }
+    }
+    let reply = rpc(
+        node,
+        "scan_feed",
+        json!({ "from": from, "limit": headers.len() }),
+    )?;
+    let page = parse_mobile_scan_page(&reply, from)?;
+    // The node may serve fewer blocks than asked for (its page budget):
+    // anchor what it served and continue from there (audit R06).
+    if page.blocks == 0 || page.blocks > headers.len() as u64 {
+        return Err(malformed_scan("scan page does not match the headers"));
+    }
+    let served = page.blocks as usize;
+    let after = header_list(&rpc(
+        node,
+        "get_headers",
+        json!({ "from": from, "limit": served }),
+    )?)?;
+    if after.len() != served
+        || after
+            .iter()
+            .zip(&headers)
+            .any(|(a, b)| a.0 != b.0 || a.1 != b.1)
+    {
+        return Err(MobileError::Failed {
+            msg: "The chain changed while scanning. Try Sync again; nothing was saved.".into(),
+        });
+    }
+    Ok(Some(AnchoredPage {
+        from_hash: headers[0].1.clone(),
+        scanned_hash: headers[served - 1].1.clone(),
+        page,
+    }))
 }
 
 /// The shared parser, not a local one. See `nightfall_wallet::amount_input`
@@ -373,26 +506,44 @@ impl MobileWallet {
             .unwrap_or(0))
     }
 
+    /// Scan in anchored pages into a copy, and adopt the copy only when the
+    /// whole run passed. Each page is tied to the block hash the previous one
+    /// ended on, so a reorg below the scan position is noticed instead of
+    /// leaving stale history on screen (audit R12). A wallet scanned by an
+    /// older version without anchors is rebuilt once from its birth height.
     pub fn sync(&self, node: String) -> Result<u32, MobileError> {
         let mut w = self.lock()?;
-        let mut from = w.scan_from();
+        let plain = w.export_state()?;
+        let mut candidate = Wallet::import_state(&plain)?;
+        drop(plain);
+        if candidate.needs_light_rebuild() {
+            candidate.begin_light_rescan()?;
+        }
         let mut found = 0u32;
         loop {
-            let reply = rpc(&node, "scan_feed", json!({ "from": from, "limit": 256 }))?;
-            let page = parse_mobile_scan_page(&reply, from)?;
-            // No wallet mutation until the complete page has passed validation.
-            let newly_found = w.ingest_scan_page(&page.outputs, &page.spent, page.scanned_to)?;
+            let from = candidate.scan_from();
+            let Some(anchored) = anchored_page(&node, from)? else {
+                break;
+            };
+            let page = &anchored.page;
+            let newly_found = candidate.ingest_anchored_scan_page(
+                &page.outputs,
+                &page.spent,
+                from,
+                page.scanned_to,
+                &anchored.from_hash,
+                &anchored.scanned_hash,
+            )?;
             found = found
                 .checked_add(newly_found)
                 .ok_or_else(|| malformed_scan("output counter overflow"))?;
-            if page.blocks == 0 {
+            // Pages overlap by the anchor block; a page that ends where it
+            // started has nothing new.
+            if page.scanned_to <= from {
                 break;
             }
-            from = page
-                .scanned_to
-                .checked_add(1)
-                .ok_or_else(|| malformed_scan("scan position overflow"))?;
         }
+        w.adopt_scan_state(candidate)?;
         Ok(found)
     }
 
@@ -458,16 +609,37 @@ impl MobileWallet {
         };
         let raw =
             serde_json::to_value(&tx).map_err(|e| MobileError::Failed { msg: e.to_string() })?;
-        let res = rpc(&node, "submit_tx", json!({ "tx": raw }))?;
-        {
-            let mut w = self.lock()?;
-            w.record_send(&tx, amount_darks, memo)?;
+        let txid = tx.txid().to_hex();
+        // Remember the payment before it leaves the phone. Until 2.0.1 it was
+        // recorded only after the node answered, so a lost answer left a sent
+        // payment unknown to the wallet and its coins spendable twice
+        // (audit R08). A pending send is offered to the node again on sync.
+        self.lock()?.record_send(&tx, amount_darks, memo)?;
+        match rpc_call(&node, "submit_tx", json!({ "tx": raw })) {
+            Ok(res) => {
+                let answered = res.get("txid").and_then(|v| v.as_str()).unwrap_or("");
+                if answered != txid {
+                    return Err(MobileError::Failed {
+                        msg: "The node answered for a different transaction. The payment stays pending and will be offered again on sync.".into(),
+                    });
+                }
+                Ok(txid)
+            }
+            Err(RpcFailure::Refused(reason)) => {
+                // The node said no: nothing was sent, so give the coins back.
+                let spent: std::collections::BTreeSet<[u8; 32]> =
+                    tx.inputs.iter().map(|i| i.commit.0).collect();
+                self.lock()?.release_sends(std::slice::from_ref(&txid), &spent)?;
+                Err(MobileError::Failed {
+                    msg: format!("The node refused the payment: {reason}"),
+                })
+            }
+            Err(RpcFailure::Unreachable(e)) => Err(MobileError::Failed {
+                msg: format!(
+                    "No answer from the node ({e}). The payment stays pending and will be offered again on sync."
+                ),
+            }),
         }
-        Ok(res
-            .get("txid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string())
     }
 }
 

@@ -957,6 +957,9 @@ impl ChainStore {
             );
 
             target.sync_all()?;
+            // Close before reading back. On wasm32 `File` has no `Drop`, which
+            // clippy reports for the browser build of the wallet.
+            #[allow(clippy::drop_non_drop)]
             drop(target);
 
             // Refuse a same-size swap or in-place rewrite between parsing

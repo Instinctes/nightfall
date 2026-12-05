@@ -1,0 +1,19 @@
+# cargo audit configuration (see .github/workflows/rustsec.yml).
+#
+# Every entry here is an advisory that was read, judged not to apply to how
+# NIGHTFALLCOIN builds or uses the crate, and is re-checked whenever the
+# dependency moves. Anything else fails the audit.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3, AVX-512 backend. 4.1.x selects that backend
+    # only when compiled with a nightly compiler; official builds use stable
+    # 1.98, and crates/nightfall-crypto/build.rs refuses a nightly x86_64
+    # build. The fix (>= 5.1) needs bulletproofs on dalek 5.
+    "RUSTSEC-2026-0620",
+    # quick-xml 0.30 via zbus_xml (Linux accessibility bus for the Core GUI,
+    # eframe 0.29). It parses the local session bus's introspection data, not
+    # network input. Goes away with the next eframe upgrade.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]

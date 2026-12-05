@@ -2,10 +2,34 @@ import SwiftUI
 import UIKit
 import CoreImage.CIFilterBuiltins
 
+/// The wallet folder holds the seed. Application Support is backed up by
+/// default, so the folder is excluded from iCloud and computer backups and
+/// encrypted while the device is locked (audit R02). Android already sets
+/// allowBackup=false. Applied on every launch, so folders created by older
+/// builds are protected too.
 private func dataDir() -> String {
-    let u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    var u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("nightfall", isDirectory: true)
-    try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(
+        at: u,
+        withIntermediateDirectories: true,
+        attributes: [.protectionKey: FileProtectionType.complete]
+    )
+    var noBackup = URLResourceValues()
+    noBackup.isExcludedFromBackup = true
+    try? u.setResourceValues(noBackup)
+    try? FileManager.default.setAttributes(
+        [.protectionKey: FileProtectionType.complete],
+        ofItemAtPath: u.path
+    )
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: u.path) {
+        for name in names {
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.complete],
+                ofItemAtPath: u.appendingPathComponent(name).path
+            )
+        }
+    }
     return u.path
 }
 
