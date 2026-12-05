@@ -46,8 +46,8 @@ BINDIR="/usr/local/bin"
 REPO="https://github.com/Instinctes/nightfall"
 # Bump both together after a reviewed Core release.
 # Refuse a moved or unexpected release tag.
-NIGHTFALL_RELEASE_TAG="v2.0.0"
-NIGHTFALL_RELEASE_SHA="7537540da3c4331cfdd2493971f112bcd5e5a42b"
+NIGHTFALL_RELEASE_TAG="v2.0.1"
+NIGHTFALL_RELEASE_SHA="bb41bf9469b1203e302a10061104780de797cc6b"
 EXPECTED_GENESIS="061a052d49607ff8f4b306c75d622ebd230cff4ec3a45a6dffc2f7738d4b20de"
 
 die() { printf '\033[31merror:\033[0m %s\n' "$1" >&2; exit 1; }
@@ -279,7 +279,10 @@ WantedBy=multi-user.target
 UNIT
 
 systemctl daemon-reload
-systemctl enable --now "$SERVICE"
+systemctl enable "$SERVICE" >/dev/null 2>&1
+# An upgrade must replace the running process, not only the file on disk:
+# `enable --now` leaves a running service on the old binary (audit NF-H-04).
+systemctl restart "$SERVICE"
 info "service enabled"
 
 # ----------------------------------------------------------------- firewall --
@@ -298,6 +301,17 @@ fi
 sleep 5
 systemctl is-active --quiet "$SERVICE" \
     || die "service did not stay up — journalctl -u $SERVICE -n 50"
+
+# The process that is running must be the binary just installed, at the
+# pinned release — not a survivor of the previous version.
+MAIN_PID="$(systemctl show -p MainPID --value "$SERVICE")"
+[ -n "$MAIN_PID" ] && [ "$MAIN_PID" != "0" ] || die "could not find the running $SERVICE process"
+cmp -s "/proc/$MAIN_PID/exe" "$BINDIR/nightfalld" \
+    || die "the running $SERVICE is not the binary just installed — restart it: systemctl restart $SERVICE"
+RUNNING_VERSION="$("$BINDIR/nightfalld" --version 2>/dev/null | awk '{print $2}')"
+[ "v$RUNNING_VERSION" = "$NIGHTFALL_RELEASE_TAG" ] \
+    || die "installed nightfalld reports $RUNNING_VERSION, expected ${NIGHTFALL_RELEASE_TAG#v}"
+info "running: nightfalld $RUNNING_VERSION (pid $MAIN_PID)"
 
 PUBLIC_IP="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || echo '<this-machine>')"
 
