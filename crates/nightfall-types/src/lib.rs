@@ -145,6 +145,10 @@ impl PowParams {
 /// [`NetworkId::binding_fork_height`].
 pub const BINDING_FORK_HEIGHT_MAINNET: u64 = 500_000;
 
+/// Mainnet activation height of the 2.0 hardening rules. See
+/// [`NetworkId::hardening_fork_height`].
+pub const HARDENING_FORK_HEIGHT_MAINNET: u64 = 720_000;
+
 /// Max timestamp drift into the future (seconds).
 ///
 /// v4 allowed ±2 h on a 15-second chain, which is 480 block intervals of
@@ -297,6 +301,20 @@ impl NetworkId {
             // Low but not zero, so the test suite can mine across the fork
             // and check both rule sets on one chain.
             Self::Devnet => 20,
+        }
+    }
+
+    /// First block validated under the 2.0 hardening rules: smaller block
+    /// limits that always fit one network message, a bounded output payload,
+    /// and a UTXO root that also commits to the coinbase flag.
+    ///
+    /// Consensus-critical, like [`Self::binding_fork_height`].
+    pub fn hardening_fork_height(self) -> u64 {
+        match self {
+            Self::Mainnet => HARDENING_FORK_HEIGHT_MAINNET,
+            Self::Testnet => 0,
+            // After the binding fork, so devnet tests cross both.
+            Self::Devnet => 40,
         }
     }
 

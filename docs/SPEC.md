@@ -373,10 +373,34 @@ Per block (stateful):
 - from height 500,000: every input key signature verifies, the key balance and
   the offset value balance hold, the coinbase output opens to the coinbase
   amount, and fees are in range (§1.6)
+- from height 720,000 (§5.1): the block limits, the output payload cap and
+  the coinbase-committing UTXO leaves apply
 - `tx_root`, `utxo_root` and `kernel_sum` match after application
 - **the supply invariant still holds**
 
 State is applied atomically: a rejected block leaves the node byte-identical.
+
+### 5.1 Hardening upgrade (protocol 2.0.0, from height 720,000)
+
+```
+block limits:   ≤ 1,024 inputs, ≤ 600 outputs, ≤ 256 kernels   (were 4,096 / 4,096 / 1,024)
+output payload: ≤ 256 bytes                                     (wallets write 120)
+utxo leaf:      H("nightfall:merkle:leaf:v3" ‖ commit ‖ Ko ‖ height_le ‖ is_coinbase)
+```
+
+- The limits keep the largest valid block inside one 4 MB network message
+  even at the payload cap, so every valid block can be relayed.
+- The leaf change makes the header's `utxo_root` commit to the coinbase flag,
+  which decides maturity. The root of a block at height ≥ 720,000 is computed
+  over the state after that block with the new leaves; below it, with the
+  original ones. Activation and reorgs across the height recompute every leaf.
+- An unspent output is never overwritten. Inserting a commitment that is
+  already in the set is a no-op on every path, trusted replay included.
+- Relay policy (not consensus), from the same height: a transaction enters the
+  mempool only if its fee is at least max(0.001 NIGHT, 0.0001 NIGHT × outputs).
+
+Devnet activates at height 40 and testnet at 0, so both run the new rules in
+tests.
 
 ---
 
@@ -387,6 +411,10 @@ Newline-delimited JSON over TCP.
 - Messages capped at **4 MB**, enforced before allocation.
 - ≤ 128 blocks per request; ≤ 64 peers.
 - Handshake checks network id, wire version and genesis hash.
+- From 2.0.0 both sides may offer `compact` in the handshake. When both do,
+  byte arrays of 16 or more bytes travel as `"hex:…"` strings instead of
+  number lists. Readers accept both spellings; a 1.1.x peer is always sent
+  the original form.
 - Sync fetches forward from the local tip; it does not replay from genesis.
 - Mempool: fee-ordered, conflict-checked, capped at 10,000 entries.
 

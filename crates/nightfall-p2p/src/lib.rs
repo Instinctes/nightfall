@@ -164,6 +164,10 @@ pub enum PeerMsg {
         pruned: bool,
         #[serde(default)]
         first_height: u64,
+        /// Can read byte arrays as `"hex:…"` strings (2.0). See
+        /// [`write_msg_mode`]. An older node omits it and gets plain JSON.
+        #[serde(default)]
+        compact: bool,
     },
     HelloOk {
         wire: u32,
@@ -190,6 +194,9 @@ pub enum PeerMsg {
         pruned: bool,
         #[serde(default)]
         first_height: u64,
+        /// See `Hello::compact`.
+        #[serde(default)]
+        compact: bool,
     },
     /// Ask a peer for the addresses it knows.
     GetPeers,
@@ -290,6 +297,76 @@ fn encode_wire_line<T: Serialize + ?Sized>(value: &T) -> std::io::Result<Vec<u8>
     Ok(out.bytes)
 }
 
+// ------------------------------------------------------------ compact wire --
+//
+// serde_json writes every byte array as decimal numbers — about 3.4
+// characters per byte. A range proof alone is 672 bytes. Between two 2.0
+// nodes byte arrays travel as `"hex:<hex>"` strings instead, about 2
+// characters per byte, so the same block is a third smaller on the wire.
+//
+// Negotiated, not assumed: each side says `compact: true` in its hello, and
+// only then writes the compact form. Reading always accepts both, so a
+// message is never refused for its spelling.
+
+/// Arrays shorter than this stay as they are; nothing that small is worth it.
+const COMPACT_MIN_LEN: usize = 16;
+const COMPACT_PREFIX: &str = "hex:";
+
+fn compact_value(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::Array(items) => {
+            let bytes: Option<Vec<u8>> = (items.len() >= COMPACT_MIN_LEN)
+                .then(|| {
+                    items
+                        .iter()
+                        .map(|x| x.as_u64().filter(|n| *n <= 255).map(|n| n as u8))
+                        .collect()
+                })
+                .flatten();
+            match bytes {
+                Some(bytes) => {
+                    *v = Value::String(format!("{COMPACT_PREFIX}{}", hex::encode(bytes)))
+                }
+                None => items.iter_mut().for_each(compact_value),
+            }
+        }
+        Value::Object(map) => map.values_mut().for_each(compact_value),
+        _ => {}
+    }
+}
+
+fn expand_value(v: &mut serde_json::Value) -> std::io::Result<()> {
+    use serde_json::Value;
+    match v {
+        Value::String(text) if text.starts_with(COMPACT_PREFIX) => {
+            let bytes = hex::decode(&text[COMPACT_PREFIX.len()..]).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "bad compact byte array")
+            })?;
+            *v = Value::Array(bytes.into_iter().map(Value::from).collect());
+        }
+        Value::Array(items) => {
+            for x in items {
+                expand_value(x)?;
+            }
+        }
+        Value::Object(map) => {
+            for x in map.values_mut() {
+                expand_value(x)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn encode_wire_line_compact<T: Serialize + ?Sized>(value: &T) -> std::io::Result<Vec<u8>> {
+    let mut tree = serde_json::to_value(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    compact_value(&mut tree);
+    encode_wire_line(&tree)
+}
+
 fn fits_wire<T: Serialize + ?Sized>(value: &T) -> bool {
     let mut out = BoundedBuffer::new(MAX_WIRE_PAYLOAD_BYTES);
     serde_json::to_writer(&mut out, value).is_ok()
@@ -350,9 +427,18 @@ pub fn fit_blocks_response(mut blocks: Vec<Block>) -> std::io::Result<Vec<Block>
 }
 
 pub fn write_msg(stream: &mut TcpStream, msg: &PeerMsg) -> std::io::Result<()> {
+    write_msg_mode(stream, msg, false)
+}
+
+/// [`write_msg`], in the compact spelling when the peer said it reads it.
+pub fn write_msg_mode(stream: &mut TcpStream, msg: &PeerMsg, compact: bool) -> std::io::Result<()> {
     // Serialize completely inside the bounded buffer before touching the
     // socket. An oversized message therefore cannot leave a partial frame.
-    let line = encode_wire_line(msg)?;
+    let line = if compact {
+        encode_wire_line_compact(msg)?
+    } else {
+        encode_wire_line(msg)?
+    };
     stream.write_all(&line)?;
     stream.flush()?;
     Ok(())
@@ -388,8 +474,19 @@ pub fn read_msg(reader: &mut BufReader<TcpStream>) -> std::io::Result<PeerMsg> {
 
     let text = std::str::from_utf8(&buf)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 message"))?;
-    serde_json::from_str(text.trim())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+    decode_wire_text(text.trim())
+}
+
+/// Parse one message in either spelling.
+pub fn decode_wire_text(text: &str) -> std::io::Result<PeerMsg> {
+    let bad =
+        |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string());
+    if !text.contains("\"hex:") {
+        return serde_json::from_str(text).map_err(bad);
+    }
+    let mut tree: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
+    expand_value(&mut tree)?;
+    serde_json::from_value(tree).map_err(bad)
 }
 
 /// Local Tor SOCKS by default. Opt out with `--proxy off`.
@@ -519,6 +616,8 @@ pub struct PeerIntro {
     pub pruned: bool,
     /// Lowest height whose body the peer can still serve. 0 for an archive.
     pub first_height: u64,
+    /// The peer reads the compact spelling (2.0).
+    pub compact: bool,
 }
 
 impl PeerIntro {
@@ -551,6 +650,7 @@ pub fn handshake(
             listen_port,
             pruned,
             first_height,
+            compact: true,
         },
     )?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -563,6 +663,7 @@ pub fn handshake(
             tip: t,
             pruned: peer_pruned,
             first_height: peer_first,
+            compact: peer_compact,
             ..
         } => {
             if wire != WIRE_VERSION {
@@ -592,6 +693,7 @@ pub fn handshake(
                 tip: t,
                 pruned: peer_pruned,
                 first_height: peer_first,
+                compact: peer_compact,
             })
         }
         PeerMsg::Error { message } => Err(std::io::Error::other(message)),
@@ -711,23 +813,95 @@ fn is_unparseable_line(e: &std::io::Error) -> bool {
 }
 
 pub fn broadcast_block(stream: &mut TcpStream, block: &Block) -> std::io::Result<()> {
-    write_msg(
+    broadcast_block_mode(stream, block, false)
+}
+
+pub fn broadcast_block_mode(
+    stream: &mut TcpStream,
+    block: &Block,
+    compact: bool,
+) -> std::io::Result<()> {
+    write_msg_mode(
         stream,
         &PeerMsg::InvBlock {
             hash: block.hash().to_hex(),
             height: block.header.height.0,
         },
+        compact,
     )?;
-    write_msg(
+    write_msg_mode(
         stream,
         &PeerMsg::Block {
             block: block.clone(),
         },
+        compact,
     )
 }
 
 pub fn broadcast_tx(stream: &mut TcpStream, tx: &Transaction) -> std::io::Result<()> {
-    write_msg(stream, &PeerMsg::Tx { tx: tx.clone() })
+    broadcast_tx_mode(stream, tx, false)
+}
+
+pub fn broadcast_tx_mode(
+    stream: &mut TcpStream,
+    tx: &Transaction,
+    compact: bool,
+) -> std::io::Result<()> {
+    write_msg_mode(stream, &PeerMsg::Tx { tx: tx.clone() }, compact)
+}
+
+#[cfg(test)]
+mod compact_wire_tests {
+    use super::*;
+
+    fn sample_block() -> Block {
+        let mut chain = nightfall_consensus::Chain::new_fair(NetworkId::Devnet).unwrap();
+        let who = nightfall_crypto::WalletKeys::generate().address();
+        chain.mine_block(&who, vec![], 1_800_000_000).unwrap()
+    }
+
+    #[test]
+    fn a_block_round_trips_in_both_spellings_and_compact_is_smaller() {
+        let msg = PeerMsg::Block {
+            block: sample_block(),
+        };
+        let plain = encode_wire_line(&msg).unwrap();
+        let compact = encode_wire_line_compact(&msg).unwrap();
+        assert!(
+            compact.len() * 10 < plain.len() * 7,
+            "{} vs {}",
+            compact.len(),
+            plain.len()
+        );
+        for line in [&plain, &compact] {
+            let text = std::str::from_utf8(line).unwrap().trim();
+            let back = decode_wire_text(text).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&back).unwrap(),
+                serde_json::to_vec(&msg).unwrap(),
+                "a message must read back exactly"
+            );
+        }
+    }
+
+    #[test]
+    fn short_arrays_and_ordinary_strings_are_left_alone() {
+        let msg = PeerMsg::Peers {
+            addrs: vec!["1.2.3.4:17891".into()],
+        };
+        let as_value = |line: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&line).unwrap();
+        assert_eq!(
+            as_value(encode_wire_line_compact(&msg).unwrap()),
+            as_value(encode_wire_line(&msg).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_malformed_compact_array_is_refused_not_guessed() {
+        let text =
+            r#"{"type":"tx","tx":{"version":1,"inputs":[],"outputs":[],"kernels":"hex:zz"}}"#;
+        assert!(decode_wire_text(text).is_err());
+    }
 }
 
 #[cfg(test)]

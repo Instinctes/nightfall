@@ -115,6 +115,12 @@ pub struct UtxoSet {
     /// itself. Equal counts therefore mean an exact, complete cache.
     #[serde(skip)]
     leaves: BTreeMap<[u8; 32], Hash256>,
+
+    /// Which leaf scheme `leaves` holds: the original, or the one from the
+    /// hardening fork that also commits to the coinbase flag. The ledger
+    /// keeps it in step with the height through [`Self::set_leaf_v2`].
+    #[serde(skip)]
+    leaf_v2: bool,
 }
 
 /// One Merkle leaf of the UTXO root. Consensus-critical: see [`UtxoSet::root`].
@@ -125,6 +131,32 @@ fn utxo_leaf(commit: &[u8; 32], e: &UtxoEntry) -> Hash256 {
     )
 }
 
+/// Domain of the leaf from the hardening fork on.
+const MERKLE_LEAF_V3: &[u8] = b"nightfall:merkle:leaf:v3";
+
+/// The leaf from the hardening fork (2.0) on. Also commits to the coinbase
+/// flag: the original leaf did not, so two UTXO sets that differ only in
+/// which outputs are still maturing had the same root.
+fn utxo_leaf_v3(commit: &[u8; 32], e: &UtxoEntry) -> Hash256 {
+    hash_multi(
+        MERKLE_LEAF_V3,
+        &[
+            commit,
+            &e.output_pk,
+            &e.height.to_le_bytes(),
+            &[u8::from(e.is_coinbase)],
+        ],
+    )
+}
+
+fn leaf_in(v2: bool, commit: &[u8; 32], e: &UtxoEntry) -> Hash256 {
+    if v2 {
+        utxo_leaf_v3(commit, e)
+    } else {
+        utxo_leaf(commit, e)
+    }
+}
+
 impl UtxoSet {
     pub fn new() -> Self {
         Self {
@@ -133,7 +165,23 @@ impl UtxoSet {
             malformed: 0,
             summed: 0,
             leaves: BTreeMap::new(),
+            leaf_v2: false,
         }
+    }
+
+    /// Switch the cached leaves to the original (`false`) or the hardening
+    /// (`true`) scheme. Recomputes every leaf when the scheme changes —
+    /// once at the fork, and again only if a reorg crosses it.
+    pub fn set_leaf_v2(&mut self, v2: bool) {
+        if self.leaf_v2 == v2 && self.leaves.len() == self.entries.len() {
+            return;
+        }
+        self.leaf_v2 = v2;
+        self.leaves = self
+            .entries
+            .iter()
+            .map(|(k, e)| (*k, leaf_in(v2, k, e)))
+            .collect();
     }
 
     pub fn len(&self) -> usize {
@@ -152,21 +200,27 @@ impl UtxoSet {
         self.entries.contains_key(&commit.0)
     }
 
+    /// Add an unspent output. Returns `false`, and changes nothing, if the
+    /// commitment is already in the set.
+    ///
+    /// Until 2.0 an existing entry was silently replaced — its key, height
+    /// and coinbase flag rewritten while the commitment stayed. Validated
+    /// blocks reject a duplicate commitment before they get here, but the
+    /// replay paths that trust a file did not, and a replaced entry is not
+    /// something anyone should be able to cause quietly.
     pub fn insert(&mut self, commit: Commitment, entry: UtxoEntry) -> bool {
-        // Replacing an entry replaces its leaf too: the height or key may differ.
-        self.leaves.insert(commit.0, utxo_leaf(&commit.0, &entry));
-        let fresh = self.entries.insert(commit.0, entry).is_none();
-        // Only a genuinely new commitment moves the sum. Re-inserting an
-        // existing one replaces the entry's metadata, not the point, and
-        // adding it twice would make the invariant reject an honest chain.
-        if fresh {
-            self.summed += 1;
-            match commit.point() {
-                Some(p) => self.sum += p,
-                None => self.malformed += 1,
-            }
+        if self.entries.contains_key(&commit.0) {
+            return false;
         }
-        fresh
+        self.leaves
+            .insert(commit.0, leaf_in(self.leaf_v2, &commit.0, &entry));
+        self.entries.insert(commit.0, entry);
+        self.summed += 1;
+        match commit.point() {
+            Some(p) => self.sum += p,
+            None => self.malformed += 1,
+        }
+        true
     }
 
     pub fn remove(&mut self, commit: &Commitment) -> Option<UtxoEntry> {
@@ -257,15 +311,21 @@ impl UtxoSet {
     /// make this incremental; that is the next optimisation, not a correctness
     /// issue.
     pub fn root(&self) -> Hash256 {
+        self.root_with(false)
+    }
+
+    /// The root in the original (`false`) or the hardening (`true`) leaf
+    /// scheme. Uses the cache when it holds that scheme completely.
+    pub fn root_with(&self, v2: bool) -> Hash256 {
         let threads = nightfall_crypto::default_threads();
-        if self.leaves.len() == self.entries.len() {
+        if self.leaf_v2 == v2 && self.leaves.len() == self.entries.len() {
             let cached: Vec<Hash256> = self.leaves.values().copied().collect();
             return merkle_root(&cached, |leaf| *leaf, SUBTREE_LEVELS, threads);
         }
         let entries: Vec<(&[u8; 32], &UtxoEntry)> = self.entries.iter().collect();
         merkle_root(
             &entries,
-            |(commit, e)| utxo_leaf(commit, e),
+            |(commit, e)| leaf_in(v2, commit, e),
             SUBTREE_LEVELS,
             threads,
         )
@@ -496,6 +556,49 @@ mod tests {
     use curve25519_dalek::scalar::Scalar;
     use rand::rngs::OsRng;
 
+    #[test]
+    fn an_existing_entry_is_never_rewritten() {
+        let mut set = UtxoSet::new();
+        let c = Commitment::new(5, &Scalar::random(&mut OsRng));
+        assert!(set.insert(c, entry()));
+        let root = set.root_with(true);
+        let other = UtxoEntry {
+            output_pk: [9; 32],
+            height: 999,
+            is_coinbase: true,
+        };
+        assert!(
+            !set.insert(c, other),
+            "a second insert must report it changed nothing"
+        );
+        assert_eq!(set.get(&c), Some(&entry()));
+        assert_eq!(set.root_with(true), root);
+        assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn the_new_leaves_commit_to_the_coinbase_flag() {
+        let c = Commitment::new(5, &Scalar::random(&mut OsRng));
+        let (mut a, mut b) = (UtxoSet::new(), UtxoSet::new());
+        let mut coinbase = entry();
+        coinbase.is_coinbase = !coinbase.is_coinbase;
+        a.insert(c, entry());
+        b.insert(c, coinbase);
+        assert_eq!(
+            a.root_with(false),
+            b.root_with(false),
+            "the old scheme could not tell them apart"
+        );
+        assert_ne!(a.root_with(true), b.root_with(true));
+        // Switching the cache back and forth gives the same answers as
+        // computing without it.
+        let (v1, v2) = (a.root_with(false), a.root_with(true));
+        a.set_leaf_v2(true);
+        assert_eq!((a.root_with(false), a.root_with(true)), (v1, v2));
+        a.set_leaf_v2(false);
+        assert_eq!((a.root_with(false), a.root_with(true)), (v1, v2));
+    }
+
     fn entry() -> UtxoEntry {
         UtxoEntry {
             output_pk: [0u8; 32],
@@ -572,6 +675,7 @@ mod tests {
             malformed: 0,
             summed: 0,
             leaves: BTreeMap::new(),
+            leaf_v2: false,
         };
         assert_eq!(round.entries.len(), utxos.entries.len());
         assert_eq!(
@@ -835,6 +939,7 @@ mod tests {
             malformed: 0,
             summed: 0,
             leaves: BTreeMap::new(),
+            leaf_v2: false,
         };
         // No cached leaves after loading: the root is computed from entries.
         assert_eq!(loaded.root(), set.root());

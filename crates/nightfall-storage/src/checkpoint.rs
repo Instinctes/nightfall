@@ -443,7 +443,10 @@ fn chain_from_checkpoint_snapshot_with_pin(
      * The root authenticates the exact surviving commitments, ownership keys
      * and creation heights against the pinned header.
      */
-    if utxos.root() != tip.utxo_root {
+    // From the hardening fork the root's leaves also commit to the coinbase
+    // flag; a checkpoint at or above it is checked in that scheme.
+    let leaf_v2 = tip.height.0 > 0 && tip.height.0 >= network.hardening_fork_height();
+    if utxos.root_with(leaf_v2) != tip.utxo_root {
         anyhow::bail!("checkpoint UTXO root does not match checkpoint header");
     }
 
@@ -500,6 +503,7 @@ fn chain_from_checkpoint_snapshot_with_pin(
         tx_count: 0,
         coinbase_maturity: maturity,
         binding_height: network.binding_fork_height(),
+        hardening_height: network.hardening_fork_height(),
     };
 
     ledger

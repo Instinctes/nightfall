@@ -56,6 +56,16 @@ pub const MAX_TXS_PER_BLOCK: usize = 512;
 /// message envelope.
 pub const BLOCK_WIRE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
 
+/// Smallest fee a node relays from the hardening fork: 0.001 NIGHT.
+pub const MIN_RELAY_FEE_DARKS: u64 = nightfall_types::DARKS_PER_NIGHT / 1_000;
+/// And per output: 0.0001 NIGHT.
+pub const MIN_RELAY_FEE_PER_OUTPUT_DARKS: u64 = nightfall_types::DARKS_PER_NIGHT / 10_000;
+
+/// The relay minimum for `tx` (see [`Chain::relay_fee_ok`]).
+pub fn min_relay_fee(tx: &Transaction) -> u64 {
+    MIN_RELAY_FEE_DARKS.max(MIN_RELAY_FEE_PER_OUTPUT_DARKS.saturating_mul(tx.outputs.len() as u64))
+}
+
 /// What `fit_for_block` made of a candidate list.
 #[derive(Debug, Default)]
 pub struct BlockFit {
@@ -77,13 +87,16 @@ pub struct BlockFit {
 /// blocks forever while the transactions stayed in every mempool. This keeps
 /// the first that fit and defers the rest to later blocks.
 pub fn fit_for_block(txs: Vec<Transaction>) -> BlockFit {
-    use nightfall_ledger::{MAX_BLOCK_INPUTS, MAX_BLOCK_KERNELS, MAX_BLOCK_OUTPUTS};
+    fit_for_block_at(txs, false)
+}
+
+/// [`fit_for_block`] for a block below (`false`) or from (`true`) the
+/// hardening fork, whose limits are lower and which bounds each output's
+/// payload.
+pub fn fit_for_block_at(txs: Vec<Transaction>, hardened: bool) -> BlockFit {
+    let limits = nightfall_ledger::BlockLimits::at(hardened);
     // The coinbase brings one output and one kernel of its own.
-    let (max_in, max_out, max_kern) = (
-        MAX_BLOCK_INPUTS,
-        MAX_BLOCK_OUTPUTS - 1,
-        MAX_BLOCK_KERNELS - 1,
-    );
+    let (max_in, max_out, max_kern) = (limits.inputs, limits.outputs - 1, limits.kernels - 1);
     let mut out = BlockFit::default();
     let (mut n_in, mut n_out, mut n_kern, mut bytes) = (0usize, 0usize, 0usize, 0usize);
     let mut inputs = std::collections::HashSet::new();
@@ -95,7 +108,12 @@ pub fn fit_for_block(txs: Vec<Transaction>) -> BlockFit {
         let alone_fits = tx.inputs.len() <= max_in
             && tx.outputs.len() <= max_out
             && tx.kernels.len() <= max_kern
-            && size <= BLOCK_WIRE_BUDGET_BYTES;
+            && size <= BLOCK_WIRE_BUDGET_BYTES
+            && (!hardened
+                || tx
+                    .outputs
+                    .iter()
+                    .all(|o| o.payload.len() <= nightfall_ledger::MAX_OUTPUT_PAYLOAD_BYTES));
         if !alone_fits {
             out.never.push(tx);
             continue;
@@ -737,11 +755,12 @@ impl Chain {
         // using the list this returns.
         // Only what fits one block together is offered at all; the rest
         // waits for the next block. What can never fit is evicted.
+        let hardened = self.ledger.hardening_active(self.next_height());
         let BlockFit {
             fit: extra_txs,
             never,
             ..
-        } = fit_for_block(extra_txs);
+        } = fit_for_block_at(extra_txs, hardened);
         let mut dropped: Vec<String> = never.iter().map(|t| t.txid().to_hex()).collect();
 
         if let Ok(t) = self.build_template(miner, extra_txs.clone(), timestamp_unix) {
@@ -1143,7 +1162,10 @@ impl Chain {
         if block.body.outputs.is_empty() || block.body.kernels.is_empty() {
             return Err(ConsensusError::BadTxCount);
         }
-        if block.body.exceeds_size_limits() {
+        if block
+            .body
+            .exceeds_size_limits_at(self.ledger.hardening_active(block.header.height))
+        {
             return Err(ConsensusError::Ledger(
                 nightfall_ledger::LedgerError::BlockTooLarge.to_string(),
             ));
@@ -1690,7 +1712,8 @@ impl Chain {
         let mut chain = Self::new_fair(network)?;
         let horizon = base
             .horizon
-            .with_binding_height(network.binding_fork_height());
+            .with_binding_height(network.binding_fork_height())
+            .with_hardening_height(network.hardening_fork_height());
         chain.ledger = horizon.clone();
         chain.horizon = Some(horizon);
         chain.horizon_work = base.horizon_work;
@@ -1729,6 +1752,30 @@ impl Chain {
     pub fn precheck_tx_typed(&self, tx: &Transaction) -> Result<(), nightfall_ledger::LedgerError> {
         self.ledger
             .check_tx_acceptable(tx, self.next_height(), self.proof_ctx())
+    }
+
+    /// Relay policy from the hardening fork: a transaction pays at least
+    /// [`MIN_RELAY_FEE_DARKS`] and at least [`MIN_RELAY_FEE_PER_OUTPUT_DARKS`]
+    /// per output. Not a consensus rule — a block may still carry a cheaper
+    /// one — but nodes no longer relay or accept them, so filling blocks and
+    /// mempools with free outputs costs something.
+    ///
+    /// Wallets have paid 0.001 NIGHT per transaction since 0.9, which covers
+    /// up to ten outputs.
+    pub fn relay_fee_ok(&self, tx: &Transaction) -> Result<(), String> {
+        if !self.ledger.hardening_active(self.next_height()) {
+            return Ok(());
+        }
+        let need = min_relay_fee(tx);
+        let paid = tx.checked_total_fee().unwrap_or(0);
+        if paid < need {
+            return Err(format!(
+                "fee too low: this transaction pays {paid} darks and needs at least {need} \
+                 ({} outputs)",
+                tx.outputs.len()
+            ));
+        }
+        Ok(())
     }
 
     /// What a transaction's stateless rules are checked against right now:

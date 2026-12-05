@@ -22,10 +22,53 @@ pub use utxo::*;
 use nightfall_crypto::{Commitment, KernelFeature};
 use nightfall_types::{Hash256, Height, NetworkId};
 
-/// Per-block aggregate limits.
+/// Per-block aggregate limits before the hardening fork.
 pub const MAX_BLOCK_INPUTS: usize = 4_096;
 pub const MAX_BLOCK_OUTPUTS: usize = 4_096;
 pub const MAX_BLOCK_KERNELS: usize = 1_024;
+
+/// Per-block limits from the hardening fork (2.0). Chosen so that the largest
+/// valid block still fits one P2P message (4 MiB of JSON, where every byte of
+/// a range proof is spelled as a decimal number). Before the fork a block
+/// could be valid and too large to send — the miner forked itself off.
+///
+/// Outputs dominate: a range proof is 672 bytes, about 2.3 KB as JSON. 600
+/// outputs still leave room for one transaction at the per-transaction
+/// maximum (512) plus the coinbase and others.
+pub const MAX_BLOCK_INPUTS_V2: usize = 1_024;
+pub const MAX_BLOCK_OUTPUTS_V2: usize = 600;
+pub const MAX_BLOCK_KERNELS_V2: usize = 256;
+
+/// Largest encrypted payload one output may carry from the hardening fork.
+/// Wallets write 120 bytes; before the fork the length was not bounded at
+/// all, so the count limits did not bound a block's size.
+pub const MAX_OUTPUT_PAYLOAD_BYTES: usize = 256;
+
+/// The aggregate limits in force for one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockLimits {
+    pub inputs: usize,
+    pub outputs: usize,
+    pub kernels: usize,
+}
+
+impl BlockLimits {
+    pub fn at(hardened: bool) -> Self {
+        if hardened {
+            Self {
+                inputs: MAX_BLOCK_INPUTS_V2,
+                outputs: MAX_BLOCK_OUTPUTS_V2,
+                kernels: MAX_BLOCK_KERNELS_V2,
+            }
+        } else {
+            Self {
+                inputs: MAX_BLOCK_INPUTS,
+                outputs: MAX_BLOCK_OUTPUTS,
+                kernels: MAX_BLOCK_KERNELS,
+            }
+        }
+    }
+}
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -44,6 +87,15 @@ pub struct LedgerState {
     /// its own network's value whenever it adopts a state.
     #[serde(default = "default_binding_height")]
     pub binding_height: u64,
+    /// First height validated under the 2.0 hardening rules. Same treatment
+    /// as `binding_height`: a state from disk without it gets the mainnet
+    /// height, and `Chain` re-applies its network's value.
+    #[serde(default = "default_hardening_height")]
+    pub hardening_height: u64,
+}
+
+fn default_hardening_height() -> u64 {
+    nightfall_types::HARDENING_FORK_HEIGHT_MAINNET
 }
 
 fn default_maturity() -> u64 {
@@ -65,6 +117,7 @@ impl LedgerState {
             tx_count: 0,
             coinbase_maturity: COINBASE_MATURITY,
             binding_height: 0,
+            hardening_height: 0,
         }
     }
 
@@ -73,8 +126,27 @@ impl LedgerState {
         Self {
             coinbase_maturity: coinbase_maturity(network),
             binding_height: network.binding_fork_height(),
+            hardening_height: network.hardening_fork_height(),
             ..Self::genesis()
         }
+    }
+
+    /// The same state with the hardening rules starting at `height`.
+    pub fn with_hardening_height(mut self, height: u64) -> Self {
+        self.hardening_height = height;
+        self.utxos.set_leaf_v2(self.leaf_v2_at(self.height));
+        self
+    }
+
+    /// Leaf scheme of the UTXO root after the block at `height`. Genesis
+    /// keeps the original scheme on every network, so its pinned hash holds.
+    pub fn leaf_v2_at(&self, height: Height) -> bool {
+        height.0 > 0 && self.hardening_active(height)
+    }
+
+    /// Are the 2.0 hardening rules in force for a block at `height`?
+    pub fn hardening_active(&self, height: Height) -> bool {
+        height.0 >= self.hardening_height
     }
 
     /// The same state with the binding rules starting at `height`.
@@ -88,8 +160,12 @@ impl LedgerState {
         height.0 >= self.binding_height
     }
 
+    /// The UTXO root as the header of the block that produced this state
+    /// commits to it. From the hardening fork each leaf also commits to the
+    /// coinbase flag, so a root no longer matches two sets that differ in
+    /// which outputs are still maturing.
     pub fn utxo_root(&self) -> Hash256 {
-        self.utxos.root()
+        self.utxos.root_with(self.leaf_v2_at(self.height))
     }
 
     pub fn kernel_sum(&self) -> Commitment {
@@ -140,9 +216,12 @@ impl LedgerState {
         if !body.is_canonical() {
             return Err(LedgerError::NonCanonicalOrder);
         }
-        if body.exceeds_size_limits() {
+        let hardened = self.hardening_active(height);
+        if body.exceeds_size_limits_at(hardened) {
             return Err(LedgerError::BlockTooLarge);
         }
+        // Keep the leaf cache in the scheme this block's root is built in.
+        self.utxos.set_leaf_v2(self.leaf_v2_at(height));
 
         // ---- Stage 1: validate against a staged view. ----
 
@@ -392,6 +471,7 @@ impl LedgerState {
         if body.coinbase_kernels() != 1 {
             return Err(LedgerError::MissingCoinbase);
         }
+        self.utxos.set_leaf_v2(self.leaf_v2_at(height));
         let fees = body.total_fee();
         if self.supply.would_exceed_cap(expected_reward) {
             return Err(LedgerError::SupplyCapExceeded);
@@ -498,6 +578,8 @@ impl LedgerState {
         self.supply = undo.supply.clone();
         self.tx_count = undo.tx_count;
         self.height = undo.height;
+        // A rewind across the hardening fork goes back to the old leaves.
+        self.utxos.set_leaf_v2(self.leaf_v2_at(self.height));
     }
 
     /// Mempool admission check: is this transaction valid against current state?
@@ -559,6 +641,14 @@ impl LedgerState {
             if check_keys && !Transaction::verify_input_key(input, &entry.output_pk) {
                 return Err(LedgerError::BadInputKeySignature);
             }
+        }
+        if self.hardening_active(next_height)
+            && tx
+                .outputs
+                .iter()
+                .any(|o| o.payload.len() > MAX_OUTPUT_PAYLOAD_BYTES)
+        {
+            return Err(LedgerError::BlockTooLarge);
         }
         for out in &tx.outputs {
             if self.utxos.contains(&out.commit) {

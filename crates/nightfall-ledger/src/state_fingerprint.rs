@@ -36,7 +36,12 @@ pub fn state_fingerprint(state: &LedgerState) -> Hash256 {
         STATE_FINGERPRINT_DOMAIN,
         &[
             &state.height.0.to_le_bytes(),
-            &state.utxo_root().0,
+            // Always the original leaf scheme. The fingerprint is a local
+            // seal, not a commitment: it must not depend on which fork
+            // height the loader happens to apply before checking it, and
+            // seals written by 1.1.8 and 1.1.9 must keep matching. The
+            // metadata root above already covers the coinbase flag.
+            &state.utxos.root_with(false).0,
             &utxo_metadata_root.0,
             &state.kernel_sum().0,
             &state.kernels.count.to_le_bytes(),
