@@ -279,7 +279,10 @@ WantedBy=multi-user.target
 UNIT
 
 systemctl daemon-reload
-systemctl enable --now "$SERVICE"
+systemctl enable "$SERVICE" >/dev/null 2>&1
+# An upgrade must replace the running process, not only the file on disk:
+# `enable --now` leaves a running service on the old binary (audit NF-H-04).
+systemctl restart "$SERVICE"
 info "service enabled"
 
 # ----------------------------------------------------------------- firewall --
@@ -298,6 +301,17 @@ fi
 sleep 5
 systemctl is-active --quiet "$SERVICE" \
     || die "service did not stay up — journalctl -u $SERVICE -n 50"
+
+# The process that is running must be the binary just installed, at the
+# pinned release — not a survivor of the previous version.
+MAIN_PID="$(systemctl show -p MainPID --value "$SERVICE")"
+[ -n "$MAIN_PID" ] && [ "$MAIN_PID" != "0" ] || die "could not find the running $SERVICE process"
+cmp -s "/proc/$MAIN_PID/exe" "$BINDIR/nightfalld" \
+    || die "the running $SERVICE is not the binary just installed — restart it: systemctl restart $SERVICE"
+RUNNING_VERSION="$("$BINDIR/nightfalld" --version 2>/dev/null | awk '{print $2}')"
+[ "v$RUNNING_VERSION" = "$NIGHTFALL_RELEASE_TAG" ] \
+    || die "installed nightfalld reports $RUNNING_VERSION, expected ${NIGHTFALL_RELEASE_TAG#v}"
+info "running: nightfalld $RUNNING_VERSION (pid $MAIN_PID)"
 
 PUBLIC_IP="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || echo '<this-machine>')"
 
