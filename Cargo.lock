@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-consensus"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "hex",
  "nightfall-crypto",
@@ -2983,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-core"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3014,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-crypto"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "argon2",
  "bip39",
@@ -3040,7 +3040,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-gpu"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "blake2",
  "libloading 0.8.9",
@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-ledger"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "curve25519-dalek",
  "hex",
@@ -3065,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-mobile"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "hex",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-node"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3107,7 +3107,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-nodekit"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-p2p"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "hex",
  "nightfall-consensus",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-storage"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-types"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "hex",
  "serde",
@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-wallet"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "nightfall-web"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "clear_on_drop",
  "console_error_panic_hook",

@@ -66,7 +66,7 @@ fn nothing_to_fetch_past_their_tip() {
 fn empty_node_may_mine_without_peers() {
     // A network of one has to start.
     assert_eq!(
-        mining_should_wait(0, 0, 0, 0, 1_800_000_000, 1_800_000_000),
+        mining_should_wait(0, 0, 0, 0, 1_800_000_000, 0, 1_800_000_000),
         None
     );
 }
@@ -76,14 +76,17 @@ fn a_loaded_chain_does_not_mine_before_a_peer_speaks() {
     // Restart / lid-open: we have history, no fresh peer. Mining now would
     // extend a tip the seed may already have left.
     let now = 1_800_000_000;
-    assert_eq!(mining_should_wait(1_900, 1_899, 0, 0, now, now), Some(1));
+    assert_eq!(mining_should_wait(1_900, 1_899, 0, 0, now, 0, now), Some(1));
 }
 
 #[test]
 fn isolated_node_mines_after_the_catchup_window() {
     let start = 1_800_000_000;
     let later = start + MAX_CATCHUP_WAIT_SECS + 1;
-    assert_eq!(mining_should_wait(1_900, 1_899, 0, 0, start, later), None);
+    assert_eq!(
+        mining_should_wait(1_900, 1_899, 0, 0, start, 0, later),
+        None
+    );
 }
 
 #[test]
@@ -93,7 +96,7 @@ fn stale_peer_height_is_not_trusted() {
     let seen = 1_800_000_000;
     let now = seen + PEER_HEIGHT_TTL_SECS + 1;
     assert_eq!(
-        mining_should_wait(1_900, 1_899, 1_899, seen, seen, now),
+        mining_should_wait(1_900, 1_899, 1_899, seen, seen, 0, now),
         Some(1)
     );
 }
@@ -101,14 +104,17 @@ fn stale_peer_height_is_not_trusted() {
 #[test]
 fn a_fresh_equal_peer_lets_us_mine() {
     let now = 1_800_000_000;
-    assert_eq!(mining_should_wait(1_900, 1_899, 1_899, now, now, now), None);
+    assert_eq!(
+        mining_should_wait(1_900, 1_899, 1_899, now, now, 0, now),
+        None
+    );
 }
 
 #[test]
 fn a_fresh_ahead_peer_holds_mining() {
     let now = 1_800_000_000;
     assert_eq!(
-        mining_should_wait(1_900, 1_899, 2_500, now, now, now),
+        mining_should_wait(1_900, 1_899, 2_500, now, now, 0, now),
         Some(601)
     );
 }
@@ -126,7 +132,7 @@ fn a_fresh_ahead_peer_holds_mining_however_long_the_sync_takes() {
     let start = 1_800_000_000;
     let now = start + MAX_CATCHUP_WAIT_SECS + 1;
     assert_eq!(
-        mining_should_wait(94_080, 94_080, 290_000, now, start, now),
+        mining_should_wait(94_080, 94_080, 290_000, now, start, 0, now),
         Some(195_920),
         "a node with a fresh peer 195,920 blocks ahead must keep waiting"
     );
@@ -134,7 +140,7 @@ fn a_fresh_ahead_peer_holds_mining_however_long_the_sync_takes() {
     // Still true much later -- a long sync is not evidence of isolation.
     let much_later = start + 86_400;
     assert_eq!(
-        mining_should_wait(94_080, 94_080, 290_000, much_later, start, much_later),
+        mining_should_wait(94_080, 94_080, 290_000, much_later, start, 0, much_later),
         Some(195_920)
     );
 }
@@ -148,7 +154,7 @@ fn an_ahead_peer_going_stale_still_releases_mining() {
     let seen = start;
     let now = seen + PEER_HEIGHT_TTL_SECS + MAX_CATCHUP_WAIT_SECS + 1;
     assert_eq!(
-        mining_should_wait(94_080, 94_080, 290_000, seen, start, now),
+        mining_should_wait(94_080, 94_080, 290_000, seen, start, 0, now),
         None
     );
 }
@@ -257,4 +263,30 @@ fn the_directory_names_seeds_and_reachable_listeners_only() {
     assert!(!list
         .iter()
         .any(|a| a.starts_with("10.") || a.contains("onion") || a.starts_with("127.")));
+}
+
+#[test]
+fn a_made_up_height_cannot_hold_a_current_miner_forever() {
+    // NF-H-03: a peer repeats a height it never serves. Our tip is recent.
+    let tip = 1_800_000_000;
+    let behind_since = tip + 10;
+    let early = behind_since + MAX_CATCHUP_WAIT_SECS - 1;
+    assert_eq!(
+        mining_should_wait(1_000, 999, 9_999_999, early, behind_since, tip, early),
+        Some(9_999_000),
+        "a fresh claim is believed while it may still be a real sync"
+    );
+    let late = behind_since + MAX_CATCHUP_WAIT_SECS + 1;
+    assert_eq!(
+        mining_should_wait(1_000, 999, 9_999_999, late, behind_since, tip, late),
+        None,
+        "no block for the whole window on a current tip: the claim is not a sync"
+    );
+    // The same stall on a tip that is days old keeps waiting: that node is
+    // really behind, and mining there would fork it off.
+    let old_tip = tip - 3 * 86_400;
+    assert_eq!(
+        mining_should_wait(1_000, 999, 9_999_999, late, behind_since, old_tip, late),
+        Some(9_999_000)
+    );
 }

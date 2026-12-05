@@ -79,18 +79,27 @@ def verify_checksums(folder, binaries, sums):
             raise ValueError(f"checksum mismatch: {name}")
 
 
-def verify_provenance(folder, files, tag, run=subprocess.run):
+def verify_provenance(folder, files, tag, run=subprocess.run, commit=None):
     for name in files:
         cmd = ["gh", "attestation", "verify", str(safe_file(folder, name)),
                "--repo", REPO, "--signer-workflow", WORKFLOW,
                "--source-ref", "refs/tags/" + tag]
+        # A tag name alone also matches provenance of another commit that once
+        # carried the same tag (audit NF-M-06). Pin the commit too.
+        if commit is not None:
+            cmd += ["--source-digest", commit]
         result = run(cmd, capture_output=True, text=True, check=False)
         if result.returncode != 0:
             raise ValueError(f"missing or invalid signed provenance: {name}; "
                              f"{(result.stderr or '')[:400]}")
 
 
-def verify(folder, tag, platform, run=subprocess.run):
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def verify(folder, tag, platform, run=subprocess.run, commit=None):
+    if commit is not None and not COMMIT_RE.match(commit):
+        raise ValueError("commit must be a full 40-character lowercase hex SHA")
     folder = Path(folder)
     binaries, sums = expected_assets(tag, platform)
     needed = set(binaries) | {sums}
@@ -98,7 +107,7 @@ def verify(folder, tag, platform, run=subprocess.run):
     if actual != needed:
         raise ValueError(f"unexpected/missing release assets: {sorted(actual ^ needed)}")
     verify_checksums(folder, binaries, sums)
-    verify_provenance(folder, [*binaries, sums], tag, run=run)
+    verify_provenance(folder, [*binaries, sums], tag, run=run, commit=commit)
 
 
 def main():
@@ -106,9 +115,12 @@ def main():
     p.add_argument("--tag", required=True)
     p.add_argument("--platform", choices=PLATFORMS, required=True)
     p.add_argument("--directory", required=True)
+    p.add_argument("--commit", required=True,
+                   help="the release commit the tag must point to (full SHA), "
+                        "as listed in the release notes or `git rev-parse <tag>^{commit}`")
     args = p.parse_args()
     try:
-        verify(args.directory, args.tag, args.platform)
+        verify(args.directory, args.tag, args.platform, commit=args.commit)
     except (ValueError, OSError) as exc:
         print("RELEASE REJECTED:", exc, file=sys.stderr)
         return 1

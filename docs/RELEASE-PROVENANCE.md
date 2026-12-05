@@ -43,7 +43,10 @@ Download one platform's files into an otherwise empty directory:
 | `macos` | `NIGHTFALLCOIN-Core-<version>-macOS-arm64.dmg`, `…-macOS-intel.dmg` + `SHA256SUMS-<version>.txt` |
 
 ```sh
-python3 scripts/check_release_provenance.py --tag v1.0.7 --platform macos --directory dist
+# --commit is the release commit the tag points to; the check refuses
+# provenance from any other commit that once carried the same tag name.
+python3 scripts/check_release_provenance.py --tag v2.0.1 --platform macos \
+    --commit bb41bf9469b1203e302a10061104780de797cc6b --directory dist
 ```
 
 Or for a single file:
