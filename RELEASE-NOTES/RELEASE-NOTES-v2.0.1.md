@@ -64,7 +64,11 @@ the data folder are unchanged.
 - **iPhone**: the wallet folder is excluded from backups and encrypted while
   the phone is locked.
 - **TLS**: the phone wallet and the website talk to the seed over HTTPS. The
-  bundled TLS libraries are updated (rustls 0.23.48, rustls-webpki 0.103.17).
+  bundled TLS libraries are updated (rustls 0.23.48, rustls-webpki 0.103.17,
+  webpki-roots 1.0.12), and so is `url` (2.5.9).
+- **Building from source** with a nightly compiler on x86_64 is refused: the
+  curve library would then pick a code path with a known arithmetic bug
+  (RUSTSEC-2026-0620). Official builds use stable Rust and never did.
 
 ## Website and downloads
 
