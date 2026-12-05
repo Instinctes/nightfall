@@ -310,66 +310,231 @@ fn encode_wire_line<T: Serialize + ?Sized>(value: &T) -> std::io::Result<Vec<u8>
 
 /// Arrays shorter than this stay as they are; nothing that small is worth it.
 const COMPACT_MIN_LEN: usize = 16;
-const COMPACT_PREFIX: &str = "hex:";
+const COMPACT_PREFIX: &[u8] = b"hex:";
 
-fn compact_value(v: &mut serde_json::Value) {
-    use serde_json::Value;
-    match v {
-        Value::Array(items) => {
-            let bytes: Option<Vec<u8>> = (items.len() >= COMPACT_MIN_LEN)
-                .then(|| {
-                    items
-                        .iter()
-                        .map(|x| x.as_u64().filter(|n| *n <= 255).map(|n| n as u8))
-                        .collect()
-                })
-                .flatten();
-            match bytes {
-                Some(bytes) => {
-                    *v = Value::String(format!("{COMPACT_PREFIX}{}", hex::encode(bytes)))
-                }
-                None => items.iter_mut().for_each(compact_value),
+/// Plain JSON a compact message may be built from. Plain spends about 3.4
+/// characters per byte where compact spends 2, so anything that compacts to
+/// one legal frame is well inside twice the frame.
+const MAX_PLAIN_FOR_COMPACT: usize = 2 * MAX_MESSAGE_BYTES;
+
+/// What one compact line may expand to: a hex pair (2 characters) becomes at
+/// most `255,` (4 characters), so twice the frame plus a little slack.
+const MAX_EXPANDED_BYTES: usize = 2 * MAX_MESSAGE_BYTES + 64;
+
+fn wire_err(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_owned())
+}
+
+/// Index just past the JSON string token that opens at `start`.
+fn json_string_end(text: &[u8], start: usize) -> std::io::Result<usize> {
+    let mut i = start + 1;
+    while i < text.len() {
+        match text[i] {
+            b'\\' => i += 2,
+            b'"' => return Ok(i + 1),
+            _ => i += 1,
+        }
+    }
+    Err(wire_err("unterminated string in peer message"))
+}
+
+/// When `text[start]` opens an array of at least [`COMPACT_MIN_LEN`] plain
+/// integers 0..=255, the bytes and the index just past the `]`.
+fn byte_array_at(text: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    let mut i = start + 1;
+    let mut out = Vec::new();
+    loop {
+        let first = i;
+        let mut value: u16 = 0;
+        while let Some(d) = text.get(i).filter(|c| c.is_ascii_digit()) {
+            value = value * 10 + u16::from(d - b'0');
+            i += 1;
+            if value > 255 || i - first > 3 {
+                return None;
             }
         }
-        Value::Object(map) => map.values_mut().for_each(compact_value),
-        _ => {}
+        if i == first || (i - first > 1 && text[first] == b'0') {
+            return None;
+        }
+        out.push(value as u8);
+        match text.get(i) {
+            Some(b',') => i += 1,
+            Some(b']') => break,
+            _ => return None,
+        }
+    }
+    (out.len() >= COMPACT_MIN_LEN).then_some((out, i + 1))
+}
+
+/// Rewrite serde_json output in the compact spelling, as text.
+///
+/// 2.0.0 built a generic JSON tree for this — one `serde_json::Value` per
+/// byte, about 32 bytes of memory for every byte sent (audit U02). This walks
+/// the text once instead. A real string that happens to start with `hex:` is
+/// written with its first letter escaped (`hex:`): it reads back as the
+/// same string, and the reader never mistakes it for bytes.
+fn compact_json(plain: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(plain.len());
+    let mut i = 0;
+    while i < plain.len() {
+        match plain[i] {
+            b'"' => {
+                let end = json_string_end(plain, i)?;
+                if plain[i + 1..end].starts_with(COMPACT_PREFIX) {
+                    out.extend_from_slice(b"\"\\u0068");
+                    out.extend_from_slice(&plain[i + 2..end]);
+                } else {
+                    out.extend_from_slice(&plain[i..end]);
+                }
+                i = end;
+            }
+            b'[' => match byte_array_at(plain, i) {
+                Some((bytes, end)) => {
+                    out.push(b'"');
+                    out.extend_from_slice(COMPACT_PREFIX);
+                    out.extend_from_slice(hex::encode(bytes).as_bytes());
+                    out.push(b'"');
+                    i = end;
+                }
+                None => {
+                    out.push(b'[');
+                    i += 1;
+                }
+            },
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
     }
 }
 
-fn expand_value(v: &mut serde_json::Value) -> std::io::Result<()> {
-    use serde_json::Value;
-    match v {
-        Value::String(text) if text.starts_with(COMPACT_PREFIX) => {
-            let bytes = hex::decode(&text[COMPACT_PREFIX.len()..]).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "bad compact byte array")
-            })?;
-            *v = Value::Array(bytes.into_iter().map(Value::from).collect());
+/// Turn every raw `"hex:…"` string back into a JSON number array, as text,
+/// so the typed parser sees exactly what a plain peer would have sent.
+/// Bounded: the result never exceeds [`MAX_EXPANDED_BYTES`].
+fn expand_json(text: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len().saturating_mul(3) / 2);
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] != b'"' {
+            out.push(text[i]);
+            i += 1;
+            continue;
         }
-        Value::Array(items) => {
-            for x in items {
-                expand_value(x)?;
+        let end = json_string_end(text, i)?;
+        let inner = &text[i + 1..end - 1];
+        match inner.strip_prefix(COMPACT_PREFIX) {
+            Some(digits) => {
+                if digits.len() % 2 != 0 {
+                    return Err(wire_err("bad compact byte array"));
+                }
+                out.push(b'[');
+                let (pairs, _) = digits.as_chunks::<2>();
+                for (n, [a, b]) in pairs.iter().enumerate() {
+                    let (Some(hi), Some(lo)) = (hex_nibble(*a), hex_nibble(*b)) else {
+                        return Err(wire_err("bad compact byte array"));
+                    };
+                    if n > 0 {
+                        out.push(b',');
+                    }
+                    let b = hi * 16 + lo;
+                    if b >= 100 {
+                        out.push(b'0' + b / 100);
+                    }
+                    if b >= 10 {
+                        out.push(b'0' + (b / 10) % 10);
+                    }
+                    out.push(b'0' + b % 10);
+                }
+                out.push(b']');
             }
+            None => out.extend_from_slice(&text[i..end]),
         }
-        Value::Object(map) => {
-            for x in map.values_mut() {
-                expand_value(x)?;
-            }
+        if out.len() > MAX_EXPANDED_BYTES {
+            return Err(wire_err("compact peer message expands beyond its budget"));
         }
-        _ => {}
+        i = end;
     }
-    Ok(())
+    Ok(out)
+}
+
+/// Memory all compact decodes may hold at once. A reader that would exceed it
+/// waits for the others instead of adding to the peak; one decode on its own
+/// is always allowed, so nothing can be starved for good.
+const DECODE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+struct DecodeBudget {
+    in_flight: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+fn decode_budget() -> &'static DecodeBudget {
+    static BUDGET: std::sync::OnceLock<DecodeBudget> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| DecodeBudget {
+        in_flight: std::sync::Mutex::new(0),
+        freed: std::sync::Condvar::new(),
+    })
+}
+
+struct DecodePermit(usize);
+
+impl DecodePermit {
+    fn acquire(bytes: usize) -> Self {
+        let budget = decode_budget();
+        let mut held = budget.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *held > 0 && *held + bytes > DECODE_BUDGET_BYTES {
+            held = budget.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held += bytes;
+        Self(bytes)
+    }
+}
+
+impl Drop for DecodePermit {
+    fn drop(&mut self) {
+        let budget = decode_budget();
+        let mut held = budget.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *held = held.saturating_sub(self.0);
+        budget.freed.notify_all();
+    }
 }
 
 fn encode_wire_line_compact<T: Serialize + ?Sized>(value: &T) -> std::io::Result<Vec<u8>> {
-    let mut tree = serde_json::to_value(value)
+    let mut plain = BoundedBuffer::new(MAX_PLAIN_FOR_COMPACT);
+    serde_json::to_writer(&mut plain, value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    compact_value(&mut tree);
-    encode_wire_line(&tree)
+    let mut line = compact_json(&plain.bytes)?;
+    if line.len() > MAX_WIRE_PAYLOAD_BYTES {
+        return Err(wire_err(&format!(
+            "peer message exceeds {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
+    line.push(b'\n');
+    Ok(line)
 }
 
 fn fits_wire<T: Serialize + ?Sized>(value: &T) -> bool {
     let mut out = BoundedBuffer::new(MAX_WIRE_PAYLOAD_BYTES);
     serde_json::to_writer(&mut out, value).is_ok()
+}
+
+/// Whether `value` fits one frame in the spelling this session writes.
+fn fits_wire_mode<T: Serialize + ?Sized>(value: &T, compact: bool) -> bool {
+    if compact {
+        encode_wire_line_compact(value).is_ok()
+    } else {
+        fits_wire(value)
+    }
 }
 
 /// Borrowed representation of the `Blocks` wire message, avoiding clones while
@@ -404,15 +569,27 @@ where
 ///
 /// Returning an empty batch for a non-empty input would falsely mean "chain
 /// ends here", so a single unrepresentable block is an explicit error instead.
-pub fn fit_blocks_response(mut blocks: Vec<Block>) -> std::io::Result<Vec<Block>> {
+pub fn fit_blocks_response(blocks: Vec<Block>) -> std::io::Result<Vec<Block>> {
+    fit_blocks_response_mode(blocks, false)
+}
+
+/// [`fit_blocks_response`], measured in the spelling the session writes —
+/// a block that only fits compact is sent to a compact peer (audit U03).
+pub fn fit_blocks_response_mode(
+    mut blocks: Vec<Block>,
+    compact: bool,
+) -> std::io::Result<Vec<Block>> {
     if blocks.is_empty() {
         return Ok(blocks);
     }
 
     let keep = largest_fitting_prefix(blocks.len(), |n| {
-        fits_wire(&BorrowedPeerMsg::Blocks {
-            blocks: &blocks[..n],
-        })
+        fits_wire_mode(
+            &BorrowedPeerMsg::Blocks {
+                blocks: &blocks[..n],
+            },
+            compact,
+        )
     });
 
     if keep == 0 {
@@ -478,15 +655,19 @@ pub fn read_msg(reader: &mut BufReader<TcpStream>) -> std::io::Result<PeerMsg> {
 }
 
 /// Parse one message in either spelling.
+///
+/// A compact line is turned back into plain JSON text and parsed straight
+/// into the typed message: no generic tree, at most twice the line in memory,
+/// and all compact decodes together stay within one shared budget.
 pub fn decode_wire_text(text: &str) -> std::io::Result<PeerMsg> {
     let bad =
         |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string());
     if !text.contains("\"hex:") {
         return serde_json::from_str(text).map_err(bad);
     }
-    let mut tree: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
-    expand_value(&mut tree)?;
-    serde_json::from_value(tree).map_err(bad)
+    let _permit = DecodePermit::acquire(text.len().saturating_mul(3));
+    let plain = expand_json(text.as_bytes())?;
+    serde_json::from_slice(&plain).map_err(bad)
 }
 
 /// Local Tor SOCKS by default. Opt out with `--proxy off`.
@@ -894,6 +1075,98 @@ mod compact_wire_tests {
             as_value(encode_wire_line_compact(&msg).unwrap()),
             as_value(encode_wire_line(&msg).unwrap())
         );
+    }
+
+    #[test]
+    fn a_real_string_that_starts_with_hex_survives_both_ways() {
+        let msg = PeerMsg::Error {
+            message: "hex:00112233445566778899aabbccddeeff".into(),
+        };
+        let line = encode_wire_line_compact(&msg).unwrap();
+        let text = std::str::from_utf8(&line).unwrap().trim();
+        assert!(!text.contains("\"hex:"), "{text}");
+        match decode_wire_text(text).unwrap() {
+            PeerMsg::Error { message } => {
+                assert_eq!(message, "hex:00112233445566778899aabbccddeeff")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_text_rewrite_matches_the_2_0_0_tree_rewrite() {
+        // What 2.0.0 nodes send must still read, and what we send must read
+        // on 2.0.0: both spell the same arrays the same way.
+        let msg = PeerMsg::Block {
+            block: sample_block(),
+        };
+        let ours: serde_json::Value =
+            serde_json::from_slice(&encode_wire_line_compact(&msg).unwrap()).unwrap();
+        let mut theirs = serde_json::to_value(&msg).unwrap();
+        fn tree_compact(v: &mut serde_json::Value) {
+            use serde_json::Value;
+            match v {
+                Value::Array(items) => {
+                    let bytes: Option<Vec<u8>> = (items.len() >= COMPACT_MIN_LEN)
+                        .then(|| {
+                            items
+                                .iter()
+                                .map(|x| x.as_u64().filter(|n| *n <= 255).map(|n| n as u8))
+                                .collect()
+                        })
+                        .flatten();
+                    match bytes {
+                        Some(b) => *v = Value::String(format!("hex:{}", hex::encode(b))),
+                        None => items.iter_mut().for_each(tree_compact),
+                    }
+                }
+                Value::Object(map) => map.values_mut().for_each(tree_compact),
+                _ => {}
+            }
+        }
+        tree_compact(&mut theirs);
+        assert_eq!(ours, theirs);
+        let back = decode_wire_text(&serde_json::to_string(&theirs).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&back).unwrap(),
+            serde_json::to_vec(&msg).unwrap()
+        );
+    }
+
+    #[test]
+    fn expansion_is_bounded_and_strict() {
+        // Uppercase hex reads, odd length and junk do not.
+        let up = r#"{"type":"error","message":"x","extra":"hex:FF00"}"#;
+        assert!(expand_json(up.as_bytes()).is_ok());
+        assert!(expand_json(br#""hex:abc""#).is_err());
+        assert!(expand_json(br#""hex:zz""#).is_err());
+        assert!(expand_json(br#""unterminated"#).is_err());
+        // Worst case: a full frame of hex digits stays inside the budget.
+        let digits = (MAX_MESSAGE_BYTES - 8) & !1;
+        let mut huge = Vec::from(&b"\"hex:"[..]);
+        huge.resize(5 + digits, b'f');
+        huge.push(b'"');
+        let out = expand_json(&huge).unwrap();
+        assert!(out.len() <= MAX_EXPANDED_BYTES);
+    }
+
+    #[test]
+    fn a_block_that_only_fits_compact_is_served_to_a_compact_peer() {
+        // A page built from copies of a real block: find a count that fits
+        // compact but not plain, and check both spellings decide correctly.
+        let block = sample_block();
+        let plain_one = encode_wire_line(&PeerMsg::Blocks {
+            blocks: vec![block.clone()],
+        })
+        .unwrap()
+        .len();
+        let n = MAX_MESSAGE_BYTES / plain_one + 8;
+        let blocks = vec![block; n];
+        let plain = fit_blocks_response(blocks.clone()).unwrap();
+        let compact = fit_blocks_response_mode(blocks, true).unwrap();
+        assert!(plain.len() < n);
+        assert!(compact.len() > plain.len());
+        assert!(encode_wire_line_compact(&PeerMsg::Blocks { blocks: compact }).is_ok());
     }
 
     #[test]

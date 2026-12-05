@@ -5,7 +5,7 @@ Store or Play Store. In the EU, iOS 17.4+ can install this build outside
 Apple’s store. Android is sideloaded as an APK.
 
 The phone **trusts a node** for what it displays. It cannot steal coins.
-Default node: `http://seed.nightfallcoin.org:17888` (light API only —
+Default node: `https://seed.nightfallcoin.org` (TLS since 2.0.1; light API only —
 no mining RPC).
 
 iPhone: download the IPA from https://nightfallcoin.org and sideload it

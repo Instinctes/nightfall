@@ -1,0 +1,30 @@
+name: RustSec advisories
+
+# Every locked dependency against the whole RustSec database, on every pull
+# request, on main and once a week. Added in 2.0.1 after an outside audit
+# found two TLS advisories by hand (rustls, rustls-webpki) that no check here
+# would have reported.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit (locked)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.98.0
+      - name: Pinned cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit Cargo.lock
+        run: cargo audit --file Cargo.lock

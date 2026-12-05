@@ -54,6 +54,14 @@ die() { printf '\033[31merror:\033[0m %s\n' "$1" >&2; exit 1; }
 info() { printf '\033[36m==>\033[0m %s\n' "$1"; }
 warn() { printf '\033[33mnote:\033[0m %s\n' "$1"; }
 
+ALLOW_OLDER=0
+for arg in "$@"; do
+    case "$arg" in
+        --allow-older) ALLOW_OLDER=1 ;;
+        *) die "unknown argument: $arg" ;;
+    esac
+done
+
 [ "$(id -u)" -eq 0 ] || die "run this as root"
 command -v systemctl >/dev/null || die "this script targets systemd; adapt it for other init systems"
 
@@ -77,6 +85,22 @@ if ! command -v cargo >/dev/null; then
     . "$HOME/.cargo/env"
 fi
 command -v cargo >/dev/null || die "cargo still not on PATH"
+
+# A copy of this script taken from an older release tag pins that older
+# release. Before building, compare the pin with the release the project
+# currently publishes and stop on a mismatch (audit U01): a node on an old
+# release stops following the network at the next upgrade height.
+CURRENT_STABLE="$(curl -fsSL --max-time 15 https://nightfallcoin.org/releases.json 2>/dev/null \
+    | tr -d ' \n' | sed -n 's/.*"stable":"\([0-9][0-9.]*\)".*/\1/p')" || CURRENT_STABLE=""
+if [ -z "$CURRENT_STABLE" ]; then
+    warn "could not read the current release from nightfallcoin.org — building the pinned $NIGHTFALL_RELEASE_TAG"
+elif [ "v$CURRENT_STABLE" != "$NIGHTFALL_RELEASE_TAG" ]; then
+    if [ "$ALLOW_OLDER" -eq 1 ]; then
+        warn "this installer pins $NIGHTFALL_RELEASE_TAG, the current release is v$CURRENT_STABLE (--allow-older given)"
+    else
+        die "this installer pins $NIGHTFALL_RELEASE_TAG, but the current release is v$CURRENT_STABLE. Download the current installer from https://nightfallcoin.org/scripts/ (or pass --allow-older if you really mean the old one)."
+    fi
+fi
 
 # -------------------------------------------------------------------- build --
 

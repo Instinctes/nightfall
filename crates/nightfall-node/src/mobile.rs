@@ -224,6 +224,7 @@ fn handle(
             method: "peers".into(),
             params: json!({}),
             id: json!(1),
+            auth: None,
         };
         let res = rpc::dispatch(&req, &state);
         return write_http(&mut stream, 200, &serde_json::to_string(&res)?);
@@ -233,6 +234,7 @@ fn handle(
             method: "status".into(),
             params: json!({}),
             id: json!(1),
+            auth: None,
         };
         let res = rpc::dispatch(&req, &state);
         return write_http(&mut stream, 200, &serde_json::to_string(&res)?);

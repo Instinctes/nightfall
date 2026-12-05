@@ -287,9 +287,30 @@ fn main() -> anyhow::Result<()> {
             };
 
             let tx = wallet.create_payment(&to_addr, amount_darks, fee_darks, &memo)?;
-            let res = rpc_call(&rpc, "submit_tx", json!({ "tx": tx }))?;
-
+            let txid = tx.txid().to_hex();
+            // Record first, then send: a lost answer must not leave a sent
+            // payment unknown to the wallet (audit R08). A refusal releases
+            // the coins again; no answer keeps the payment pending, and the
+            // next sync offers it to the node again.
             wallet.mark_pending_spend(&tx)?;
+            let res = match rpc_call(&rpc, "submit_tx", json!({ "tx": tx })) {
+                Ok(res) => res,
+                Err(e) if e.to_string().starts_with("node error:") => {
+                    let spent: std::collections::BTreeSet<[u8; 32]> =
+                        tx.inputs.iter().map(|i| i.commit.0).collect();
+                    wallet.release_sends(std::slice::from_ref(&txid), &spent)?;
+                    return Err(e.context("the node refused the payment; nothing was sent"));
+                }
+                Err(e) => {
+                    return Err(e.context(
+                        "no answer from the node; the payment stays pending and is offered again on the next sync",
+                    ))
+                }
+            };
+            anyhow::ensure!(
+                res.get("txid").and_then(|v| v.as_str()) == Some(txid.as_str()),
+                "the node answered for a different transaction; the payment stays pending"
+            );
 
             println!("sent........... {}", Amount(amount_darks));
             println!("fee (burned)... {}", Amount(fee_darks));
@@ -464,19 +485,17 @@ fn follow(wallet: &mut Wallet, rpc: &str) -> anyhow::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
 
-    let req = json!({
+    let req = with_rpc_auth(json!({
         "method": "scan_subscribe",
         "params": { "from": wallet.scanned_to(), "limit": 256 },
         "id": 1
-    });
+    }));
     writeln!(writer, "{req}")?;
     writer.flush()?;
 
-    let mut line = String::new();
-    while reader.read_line(&mut line)? > 0 {
+    while let Some(line) = read_rpc_line(&mut reader)? {
         let res: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|e| anyhow::anyhow!("bad response from node: {e}"))?;
-        line.clear();
         if let Some(e) = res.get("error").and_then(|v| v.as_str()) {
             anyhow::bail!("node error: {e}");
         }
@@ -503,6 +522,38 @@ fn follow(wallet: &mut Wallet, rpc: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One reply from the node may be this long. Scan pages are bounded by the
+/// node far below it; a broken or hostile node configured here can no longer
+/// make the wallet buffer an endless line (audit R13).
+const MAX_RPC_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read one newline-terminated reply, refusing anything longer than
+/// [`MAX_RPC_LINE_BYTES`]. `None` at a clean end of stream.
+fn read_rpc_line<R: BufRead>(reader: &mut R) -> anyhow::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = std::io::Read::take(reader, MAX_RPC_LINE_BYTES + 1).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        n as u64 <= MAX_RPC_LINE_BYTES,
+        "node reply exceeds {MAX_RPC_LINE_BYTES} bytes"
+    );
+    Ok(Some(
+        String::from_utf8(buf).map_err(|_| anyhow::anyhow!("node reply is not UTF-8"))?,
+    ))
+}
+
+/// Attach `NF_RPC_TOKEN`, when set, the way the node expects it.
+fn with_rpc_auth(mut req: serde_json::Value) -> serde_json::Value {
+    if let Ok(token) = std::env::var("NF_RPC_TOKEN") {
+        if !token.is_empty() {
+            req["auth"] = serde_json::Value::String(token);
+        }
+    }
+    req
+}
+
 fn rpc_call(
     addr: &str,
     method: &str,
@@ -516,12 +567,12 @@ fn rpc_call(
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
 
-    let req = json!({ "method": method, "params": params, "id": 1 });
+    let req = with_rpc_auth(json!({ "method": method, "params": params, "id": 1 }));
     writeln!(writer, "{req}")?;
     writer.flush()?;
 
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let line = read_rpc_line(&mut reader)?
+        .ok_or_else(|| anyhow::anyhow!("node closed the connection without answering"))?;
 
     let res: serde_json::Value = serde_json::from_str(line.trim())
         .map_err(|e| anyhow::anyhow!("bad response from node: {e}"))?;

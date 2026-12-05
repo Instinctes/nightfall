@@ -100,11 +100,13 @@ fn rpc(addr: &str, method: &str, params: Value) -> Result<Value> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    writeln!(
-        stream,
-        "{}",
-        json!({"method":method,"params":params,"id":1})
-    )?;
+    let mut req = json!({"method":method,"params":params,"id":1});
+    if let Ok(token) = std::env::var("NF_RPC_TOKEN") {
+        if !token.is_empty() {
+            req["auth"] = Value::String(token);
+        }
+    }
+    writeln!(stream, "{req}")?;
     let mut line = String::new();
     BufReader::new(stream)
         .take(16 * 1024 * 1024 + 1)

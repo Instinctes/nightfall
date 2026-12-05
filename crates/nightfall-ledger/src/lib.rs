@@ -609,8 +609,83 @@ impl LedgerState {
     /// the same network and fork state. A node runs those proofs without its
     /// lock and then takes the lock for this.
     pub fn check_tx_state(&self, tx: &Transaction, next_height: Height) -> Result<(), LedgerError> {
+        self.check_tx_state_with(tx, next_height, |input, output_pk, check_keys| {
+            verify_one_input(input, output_pk, check_keys)
+        })
+    }
+
+    /// What the input signatures of `tx` must be checked against right now:
+    /// each input's one-time key, and whether the binding key signatures are
+    /// due. Read under the node lock; the signatures themselves can then be
+    /// verified without it ([`verify_input_signatures`]).
+    pub fn input_keys(
+        &self,
+        tx: &Transaction,
+        next_height: Height,
+    ) -> Result<(Vec<[u8; 32]>, bool), LedgerError> {
+        let check_keys = self.binding_active(next_height) || tx.has_full_binding();
+        let keys = tx
+            .inputs
+            .iter()
+            .map(|input| {
+                self.utxos.get(&input.commit).map(|e| e.output_pk).ok_or(
+                    LedgerError::UnknownInput {
+                        commit: input.commit.to_hex(),
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((keys, check_keys))
+    }
+
+    /// [`check_tx_state`](Self::check_tx_state) for a transaction whose input
+    /// signatures were already verified against `keys` without the lock.
+    /// Instead of verifying again it requires every input to still resolve to
+    /// exactly the key that was checked.
+    pub fn check_tx_state_verified(
+        &self,
+        tx: &Transaction,
+        next_height: Height,
+        keys: &[[u8; 32]],
+        checked_keys: bool,
+    ) -> Result<(), LedgerError> {
+        if keys.len() != tx.inputs.len() {
+            return Err(LedgerError::BadInputSignature);
+        }
+        let mut next = keys.iter();
+        self.check_tx_state_with(tx, next_height, |_, output_pk, check_keys| {
+            if next.next() != Some(output_pk) {
+                return Err(LedgerError::BadInputSignature);
+            }
+            if check_keys && !checked_keys {
+                return Err(LedgerError::BadInputKeySignature);
+            }
+            Ok(())
+        })
+    }
+
+    fn check_tx_state_with(
+        &self,
+        tx: &Transaction,
+        next_height: Height,
+        mut verify_input: impl FnMut(&crate::Input, &[u8; 32], bool) -> Result<(), LedgerError>,
+    ) -> Result<(), LedgerError> {
         if tx.is_coinbase() {
             return Err(LedgerError::CoinbaseInMempool);
+        }
+        // Cheapest first: shape before any lookup or signature.
+        if self.hardening_active(next_height)
+            && tx
+                .outputs
+                .iter()
+                .any(|o| o.payload.len() > MAX_OUTPUT_PAYLOAD_BYTES)
+        {
+            return Err(LedgerError::BlockTooLarge);
+        }
+        for k in &tx.kernels {
+            if k.feature == KernelFeature::Coinbase {
+                return Err(LedgerError::CoinbaseInMempool);
+            }
         }
         let binding = self.binding_active(next_height);
         // Before the fork the binding fields are optional, but a transaction
@@ -635,20 +710,7 @@ impl LedgerState {
                     now: next_height.0,
                 });
             }
-            if !Transaction::verify_input_signature(input, &entry.output_pk) {
-                return Err(LedgerError::BadInputSignature);
-            }
-            if check_keys && !Transaction::verify_input_key(input, &entry.output_pk) {
-                return Err(LedgerError::BadInputKeySignature);
-            }
-        }
-        if self.hardening_active(next_height)
-            && tx
-                .outputs
-                .iter()
-                .any(|o| o.payload.len() > MAX_OUTPUT_PAYLOAD_BYTES)
-        {
-            return Err(LedgerError::BlockTooLarge);
+            verify_input(input, &entry.output_pk, check_keys)?;
         }
         for out in &tx.outputs {
             if self.utxos.contains(&out.commit) {
@@ -657,13 +719,38 @@ impl LedgerState {
                 });
             }
         }
-        for k in &tx.kernels {
-            if k.feature == KernelFeature::Coinbase {
-                return Err(LedgerError::CoinbaseInMempool);
-            }
-        }
         Ok(())
     }
+}
+
+fn verify_one_input(
+    input: &crate::Input,
+    output_pk: &[u8; 32],
+    check_keys: bool,
+) -> Result<(), LedgerError> {
+    if !Transaction::verify_input_signature(input, output_pk) {
+        return Err(LedgerError::BadInputSignature);
+    }
+    if check_keys && !Transaction::verify_input_key(input, output_pk) {
+        return Err(LedgerError::BadInputKeySignature);
+    }
+    Ok(())
+}
+
+/// Verify every input signature of `tx` against keys read earlier with
+/// [`LedgerState::input_keys`]. Needs no ledger, so no lock.
+pub fn verify_input_signatures(
+    tx: &Transaction,
+    keys: &[[u8; 32]],
+    check_keys: bool,
+) -> Result<(), LedgerError> {
+    if keys.len() != tx.inputs.len() {
+        return Err(LedgerError::BadInputSignature);
+    }
+    tx.inputs
+        .iter()
+        .zip(keys)
+        .try_for_each(|(input, key)| verify_one_input(input, key, check_keys))
 }
 
 /// Ledger as it was before one block, plus the commitments that block created.

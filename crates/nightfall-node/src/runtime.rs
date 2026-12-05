@@ -402,6 +402,9 @@ pub struct NodeInner {
     /// socket. Without a throttle, every 4-second Status tick would
     /// start the same download.
     pub last_reorg_fetch: HashMap<String, u64>,
+    /// Whether the relay floor applied to the next block at the last tip
+    /// change; see `sweep_mempool_for_relay_floor`.
+    relay_floor_active: bool,
     /// Peers whose heavier branch failed validation, and until when we do
     /// not download it again. Separate from `last_reorg_fetch` on purpose:
     /// that map is capped, and peers on old rules after a network upgrade
@@ -557,6 +560,7 @@ impl NodeInner {
     }
 
     fn bump_tip(&mut self) {
+        self.sweep_mempool_for_relay_floor();
         self.tip_epoch.fetch_add(1, Ordering::SeqCst);
         self.stalled_on_fork.store(false, Ordering::SeqCst);
         self.fork_rewind.store(0, Ordering::SeqCst);
@@ -568,6 +572,25 @@ impl NodeInner {
             *gen = gen.wrapping_add(1);
         }
         self.tip_notify.1.notify_all();
+    }
+
+    /// When the next block is the first under the relay floor, entries the
+    /// floor refuses leave the pool: they were accepted under the old policy
+    /// and would otherwise be relayed and mined as if accepted under the new
+    /// one (audit U04). Only on the transition, and only the fee check.
+    fn sweep_mempool_for_relay_floor(&mut self) {
+        let active = self.chain.ledger.hardening_active(self.chain.next_height());
+        if active && !self.relay_floor_active {
+            let chain = &self.chain;
+            let dropped = self
+                .mempool
+                .unacceptable_ids(|tx| chain.relay_fee_ok(tx).is_ok());
+            if !dropped.is_empty() {
+                let n = self.mempool.drop_ids(&dropped);
+                tracing::info!("relay floor active: dropped {n} mempool tx(s) below it");
+            }
+        }
+        self.relay_floor_active = active;
     }
 
     pub fn submit_tx(&mut self, tx: Transaction) -> Result<String, String> {
@@ -1156,6 +1179,7 @@ impl NodeHandle {
             ibd_buffer: BTreeMap::new(),
             reorg_in_flight: Arc::new(AtomicBool::new(false)),
             last_reorg_fetch: HashMap::new(),
+            relay_floor_active: false,
             invalid_branch_until: HashMap::new(),
             last_wall_tick: AtomicU64::new(now_unix()),
             confirmed_peers: HashSet::new(),
@@ -3566,8 +3590,33 @@ fn prepare_live_socket(stream: &TcpStream) -> std::io::Result<()> {
 
 /// Was the transaction new to this node, or already held?
 pub(crate) enum Admission {
-    Fresh,
+    /// New, and every signature checked without the lock. Finish with
+    /// [`finish_admission`] under the lock.
+    Fresh(VerifiedInputs),
     Known,
+}
+
+/// Input keys the signatures were verified against, read under the lock and
+/// checked outside it.
+pub(crate) struct VerifiedInputs {
+    keys: Vec<[u8; 32]>,
+    check_keys: bool,
+}
+
+/// The locked half of admission: the relay policy and the state, again,
+/// against the tip that is current *now* — the tip may have moved, even
+/// across the fork height, while the proofs were checked (audit U04). Input
+/// signatures are not verified again; every input must still resolve to the
+/// key they were verified against.
+pub(crate) fn finish_admission(
+    g: &NodeInner,
+    tx: &Transaction,
+    inputs: &VerifiedInputs,
+) -> Result<(), String> {
+    g.chain.relay_fee_ok(tx)?;
+    g.chain
+        .precheck_tx_state_verified(tx, &inputs.keys, inputs.check_keys)
+        .map_err(|e| e.to_string())
 }
 
 /// Results of stateless verification, by content hash. Bounded; oldest out.
@@ -3607,7 +3656,7 @@ fn tx_content_key(tx: &Transaction, ctx: &[u8], binding: bool) -> Option<[u8; 32
 /// and signatures hold and the caller should run the state checks under the
 /// lock (`Chain::precheck_tx_state`).
 pub(crate) fn admit_tx(state: &SharedState, tx: &Transaction) -> Result<Admission, String> {
-    let (ctx, binding, known, fee) = {
+    let (ctx, binding, known, policy) = {
         let g = state.lock().unwrap();
         let (ctx, binding) = g.chain.tx_stateless_params();
         (
@@ -3617,55 +3666,75 @@ pub(crate) fn admit_tx(state: &SharedState, tx: &Transaction) -> Result<Admissio
             g.chain.relay_fee_ok(tx),
         )
     };
+    // Cheapest check first, and before anything is acknowledged: a
+    // transaction below the relay policy is not worth a single proof, and a
+    // held one is no longer "accepted" once the policy refuses it.
+    policy?;
     if known {
         return Ok(Admission::Known);
     }
-    // Cheapest check first: a transaction below the relay minimum is not
-    // worth a single proof.
-    fee?;
     if tx.is_coinbase() {
         return Err("coinbase transactions are not relayed".into());
     }
     let key = tx_content_key(tx, ctx, binding).ok_or("transaction does not serialize")?;
-    if let Some(&ok) = stateless_cache().lock().unwrap().results.get(&key) {
-        return if ok {
-            Ok(Admission::Fresh)
-        } else {
-            Err("transaction failed verification before".into())
-        };
-    }
-    let verdict = tx.verify_stateless_rules(ctx, binding);
-    {
-        let mut cache = stateless_cache().lock().unwrap();
-        if cache.results.insert(key, verdict.is_ok()).is_none() {
-            cache.order.push_back(key);
-            while cache.order.len() > STATELESS_CACHE_ENTRIES {
-                if let Some(old) = cache.order.pop_front() {
-                    cache.results.remove(&old);
+    let cached = stateless_cache().lock().unwrap().results.get(&key).copied();
+    match cached {
+        Some(false) => return Err("transaction failed verification before".into()),
+        Some(true) => {}
+        None => {
+            let verdict = tx.verify_stateless_rules(ctx, binding);
+            {
+                let mut cache = stateless_cache().lock().unwrap();
+                if cache.results.insert(key, verdict.is_ok()).is_none() {
+                    cache.order.push_back(key);
+                    while cache.order.len() > STATELESS_CACHE_ENTRIES {
+                        if let Some(old) = cache.order.pop_front() {
+                            cache.results.remove(&old);
+                        }
+                    }
                 }
             }
+            verdict.map_err(|e| e.to_string())?;
         }
     }
-    verdict
-        .map(|()| Admission::Fresh)
-        .map_err(|e| e.to_string())
+    // Input signatures depend on the spent outputs' keys: read those under
+    // the lock (a lookup), verify without it (audit R11).
+    let (keys, check_keys) = {
+        let g = state.lock().unwrap();
+        g.chain.tx_input_keys(tx).map_err(|e| e.to_string())?
+    };
+    nightfall_ledger::verify_input_signatures(tx, &keys, check_keys).map_err(|e| e.to_string())?;
+    Ok(Admission::Fresh(VerifiedInputs { keys, check_keys }))
 }
 
-/// RPC and phone API entry point: proofs outside the lock, state inside.
+/// RPC and phone API entry point: proofs and signatures outside the lock,
+/// policy and state inside.
 pub(crate) fn submit_tx_unlocked(state: &SharedState, tx: Transaction) -> Result<String, String> {
     match admit_tx(state, &tx)? {
         Admission::Known => Ok(tx.txid().to_hex()),
-        Admission::Fresh => {
+        Admission::Fresh(inputs) => {
             let mut g = state.lock().unwrap();
-            g.chain.precheck_tx_state(&tx).map_err(|e| e.to_string())?;
+            finish_admission(&g, &tx, &inputs)?;
             g.submit_checked_tx(tx)
         }
     }
 }
 
+/// Whether a held transaction may stay after the tip changed.
+///
+/// Its proofs and signatures were verified at admission, and nothing they
+/// depend on can change after the fork activations already behind us, so the
+/// recheck is the state and the relay policy only — cheap, under the lock
+/// (audit R11). The policy is part of it on purpose: when the next block
+/// crosses the hardening height, entries the new floor refuses leave the
+/// pool instead of being mined or relayed as if accepted (audit U04).
+pub(crate) fn mempool_entry_still_ok(chain: &Chain, tx: &Transaction) -> bool {
+    chain.relay_fee_ok(tx).is_ok() && chain.precheck_tx_state(tx).is_ok()
+}
+
 /// A generous estimate of a block's JSON size on the wire: byte arrays are
 /// written as decimal numbers, about 3.4 characters per byte.
-fn approx_wire_bytes(block: &Block) -> usize {
+pub(crate) fn approx_wire_bytes(block: &Block) -> usize {
     let b = &block.body;
     2_048 + b.outputs.len() * 3_400 + b.inputs.len() * 700 + b.kernels.len() * 900
 }
@@ -3840,7 +3909,7 @@ fn peer_io_loop(
                 // Send the largest prefix that is guaranteed to fit. Clients
                 // paginate short byte-limited pages until the requested count
                 // or actual chain end is reached.
-                let blocks = nightfall_p2p::fit_blocks_response(blocks)?;
+                let blocks = nightfall_p2p::fit_blocks_response_mode(blocks, sess.compact)?;
                 sess.send(&PeerMsg::Blocks { blocks })?;
             }
 
@@ -3962,9 +4031,9 @@ fn peer_io_loop(
                     continue;
                 }
                 let newly = match admit_tx(state, &tx) {
-                    Ok(Admission::Fresh) => {
+                    Ok(Admission::Fresh(inputs)) => {
                         let mut g = state.lock().unwrap();
-                        match g.chain.precheck_tx_state(&tx) {
+                        match finish_admission(&g, &tx, &inputs) {
                             Ok(()) => g.mempool.insert(tx.clone(), now_unix()),
                             Err(e) => {
                                 tracing::debug!("reject tx: {e}");
@@ -4217,7 +4286,7 @@ fn consider_branch(state: &SharedState, block: Block, peer_label: &str) {
                 // log repeated "duplicate output commitment" once a second.
                 let dropped = g
                     .mempool
-                    .unacceptable_ids(|tx| g.chain.precheck_tx(tx).is_ok());
+                    .unacceptable_ids(|tx| mempool_entry_still_ok(&g.chain, tx));
                 if !dropped.is_empty() {
                     let n = g.mempool.drop_ids(&dropped);
                     tracing::info!("reorg: dropped {n} mempool tx(s) the new branch invalidates");
@@ -4867,7 +4936,7 @@ fn sync_from_peer(state: &SharedState, addr: &str, shutdown: &Arc<Shutdown>) -> 
                     // Same reconciliation as the other reorg path above.
                     let dropped = g
                         .mempool
-                        .unacceptable_ids(|tx| g.chain.precheck_tx(tx).is_ok());
+                        .unacceptable_ids(|tx| mempool_entry_still_ok(&g.chain, tx));
                     if !dropped.is_empty() {
                         let n = g.mempool.drop_ids(&dropped);
                         tracing::info!(

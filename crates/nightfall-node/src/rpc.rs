@@ -26,6 +26,70 @@ pub(crate) struct RpcReq {
     pub(crate) params: serde_json::Value,
     #[serde(default)]
     pub(crate) id: serde_json::Value,
+    /// The RPC token, when the node requires one (`NF_RPC_TOKEN`).
+    #[serde(default)]
+    pub(crate) auth: Option<String>,
+}
+
+/// Approximate wire bytes one `get_blocks` reply may carry.
+const RPC_GET_BLOCKS_BUDGET: usize = 1024 * 1024;
+
+/// Shortest token accepted from `NF_RPC_TOKEN`.
+const MIN_RPC_TOKEN_LEN: usize = 32;
+
+/// The token every RPC request must carry, if any.
+///
+/// A loopback RPC needs none unless the operator sets one. A non-loopback RPC
+/// needs `NF_ALLOW_PUBLIC_RPC=1` *and* a token of at least 32 characters:
+/// until 2.0.1 the escape hatch opened the unauthenticated RPC — mining,
+/// payments, bulk block reads — to whoever could reach the port (NF-2026-009).
+fn rpc_token_for(addr: &str) -> Result<Option<String>, String> {
+    rpc_token_policy(
+        addr,
+        std::env::var("NF_ALLOW_PUBLIC_RPC").is_ok(),
+        std::env::var("NF_RPC_TOKEN").ok(),
+    )
+}
+
+fn rpc_token_policy(
+    addr: &str,
+    allow_public: bool,
+    token: Option<String>,
+) -> Result<Option<String>, String> {
+    let token = token.filter(|t| !t.is_empty());
+    if let Some(t) = &token {
+        if t.chars().count() < MIN_RPC_TOKEN_LEN {
+            return Err(format!(
+                "NF_RPC_TOKEN must be at least {MIN_RPC_TOKEN_LEN} characters"
+            ));
+        }
+    }
+    if is_loopback_addr(addr) {
+        return Ok(token);
+    }
+    if !allow_public {
+        return Err(format!(
+            "refusing to bind RPC to non-loopback address {addr}. Use 127.0.0.1, or set \
+             NF_ALLOW_PUBLIC_RPC=1 together with NF_RPC_TOKEN (32+ characters); every \
+             request must then carry \"auth\": \"<token>\""
+        ));
+    }
+    match token {
+        Some(t) => Ok(Some(t)),
+        None => Err(format!(
+            "NF_ALLOW_PUBLIC_RPC needs NF_RPC_TOKEN (32+ characters) since 2.0.1; \
+             refusing to bind an unauthenticated RPC to {addr}"
+        )),
+    }
+}
+
+fn token_matches(expected: &str, given: Option<&str>) -> bool {
+    use subtle::ConstantTimeEq;
+    let Some(given) = given else {
+        return false;
+    };
+    let (a, b) = (expected.as_bytes(), given.as_bytes());
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 #[derive(Debug, Serialize)]
@@ -217,15 +281,13 @@ pub(crate) fn spawn_rpc(
     shutdown: Arc<Shutdown>,
     workers: Arc<Workers>,
 ) {
-    if !is_loopback_addr(&addr) && std::env::var("NF_ALLOW_PUBLIC_RPC").is_err() {
-        tracing::error!(
-            "refusing to bind RPC to non-loopback address {addr}. \
-             The RPC is unauthenticated and grants full wallet control. \
-             Use 127.0.0.1, or set NF_ALLOW_PUBLIC_RPC=1 if it sits behind an \
-             authenticating reverse proxy."
-        );
-        return;
-    }
+    let token = match rpc_token_for(&addr) {
+        Ok(t) => t.map(Arc::new),
+        Err(e) => {
+            tracing::error!("{e}");
+            return;
+        }
+    };
 
     let active = Arc::new(AtomicUsize::new(0));
     let subscriptions = Arc::new(AtomicUsize::new(0));
@@ -260,9 +322,10 @@ pub(crate) fn spawn_rpc(
                     let stream_budget = Arc::clone(&subscriptions);
                     let stop = Arc::clone(&shutdown);
                     let workers = Arc::clone(&client_workers);
+                    let token = token.clone();
                     workers.spawn(move || {
                         let _slot = slot;
-                        if let Err(e) = handle_client(stream, st, stream_budget, stop) {
+                        if let Err(e) = handle_client(stream, st, stream_budget, stop, token) {
                             tracing::debug!("rpc client: {e}");
                         }
                     });
@@ -288,6 +351,7 @@ fn handle_client(
     state: SharedState,
     subscriptions: Arc<AtomicUsize>,
     shutdown: Arc<Shutdown>,
+    token: Option<Arc<String>>,
 ) -> anyhow::Result<()> {
     if shutdown.is_requested() {
         return Ok(());
@@ -330,6 +394,13 @@ fn handle_client(
                 continue;
             }
         };
+        if let Some(t) = &token {
+            if !token_matches(t, req.auth.as_deref()) {
+                let res = err("unauthorized", req.id.clone());
+                writeln!(writer, "{}", serde_json::to_string(&res)?)?;
+                break;
+            }
+        }
         if req.method == "scan_subscribe" {
             // Preserve the independent subscription budget.
             let Some(_stream_slot) = reserve(&subscriptions, MAX_RPC_STREAMS) else {
@@ -549,17 +620,35 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(128)
                 .min(nightfall_p2p::MAX_BLOCKS_PER_REQUEST as u64) as usize;
-            let g = state.lock().unwrap();
-            if from < g.chain.first_height {
-                return err(
-                    format!(
-                        "this node is pruned; bodies start at height {}",
-                        g.chain.first_height
-                    ),
-                    id,
-                );
-            }
-            match serde_json::to_value(g.chain.blocks_from(from, limit)) {
+            // Copy about one megabyte of blocks under the lock and build the
+            // reply without it. Converting up to 128 full bodies into a JSON
+            // tree while holding the lock let one caller stall the node and
+            // allocate hundreds of megabytes (NF-2026-004). At least one
+            // block is always returned, so paging never stalls.
+            let blocks = {
+                let g = state.lock().unwrap();
+                if from < g.chain.first_height {
+                    return err(
+                        format!(
+                            "this node is pruned; bodies start at height {}",
+                            g.chain.first_height
+                        ),
+                        id,
+                    );
+                }
+                let mut bytes = 0usize;
+                let mut page = Vec::new();
+                let skip = (from - g.chain.first_height) as usize;
+                for block in g.chain.blocks.iter().skip(skip).take(limit) {
+                    bytes += crate::runtime::approx_wire_bytes(block);
+                    if !page.is_empty() && bytes > RPC_GET_BLOCKS_BUDGET {
+                        break;
+                    }
+                    page.push(block.clone());
+                }
+                page
+            };
+            match serde_json::to_value(blocks) {
                 Ok(v) => ok(v, id),
                 Err(e) => err(e.to_string(), id),
             }
@@ -641,20 +730,24 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
         "mine_one" => {
             // Build the template and mine it without holding the lock.
             let (template, miner_present) = {
-                let g = state.lock().unwrap();
-                match &g.miner {
+                let mut g = state.lock().unwrap();
+                match g.miner {
                     None => (None, false),
                     Some(m) => {
                         let txs = g
                             .mempool
                             .select_for_block(nightfall_consensus::MAX_TXS_PER_BLOCK - 1);
-                        (
-                            g.chain
-                                .build_template_filtering(m, txs, now_unix())
-                                .ok()
-                                .map(|(t, _)| t),
-                            true,
-                        )
+                        let built = g.chain.build_template_filtering(&m, txs, now_unix()).ok();
+                        // Same as the background miner: what can never go into
+                        // a block leaves the pool, instead of being offered to
+                        // every template again.
+                        let template = built.map(|(t, dropped)| {
+                            if !dropped.is_empty() {
+                                g.mempool.drop_ids(&dropped);
+                            }
+                            t
+                        });
+                        (template, true)
                     }
                 }
             };
@@ -1081,5 +1174,43 @@ mod tests {
             io::ErrorKind::TimedOut,
         );
         sender.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rpc_token_tests {
+    use super::*;
+
+    const GOOD: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn loopback_needs_no_token_but_honours_one() {
+        assert_eq!(rpc_token_policy("127.0.0.1:17881", false, None), Ok(None));
+        assert_eq!(
+            rpc_token_policy("127.0.0.1:17881", false, Some(GOOD.into())),
+            Ok(Some(GOOD.into()))
+        );
+    }
+
+    #[test]
+    fn a_public_rpc_needs_the_switch_and_a_long_token() {
+        assert!(rpc_token_policy("0.0.0.0:17881", false, Some(GOOD.into())).is_err());
+        assert!(rpc_token_policy("0.0.0.0:17881", true, None).is_err());
+        assert!(rpc_token_policy("0.0.0.0:17881", true, Some("short".into())).is_err());
+        assert_eq!(
+            rpc_token_policy("0.0.0.0:17881", true, Some(GOOD.into())),
+            Ok(Some(GOOD.into()))
+        );
+    }
+
+    #[test]
+    fn tokens_compare_exactly() {
+        assert!(token_matches(GOOD, Some(GOOD)));
+        assert!(!token_matches(GOOD, None));
+        assert!(!token_matches(
+            GOOD,
+            Some("0123456789abcdef0123456789abcdeX")
+        ));
+        assert!(!token_matches(GOOD, Some("0123456789abcdef")));
     }
 }

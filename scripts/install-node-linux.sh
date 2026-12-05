@@ -34,6 +34,7 @@ REPO="https://github.com/Instinctes/nightfall"
 # Refuse a moved or unexpected release tag.
 NIGHTFALL_RELEASE_TAG="v2.0.0"
 NIGHTFALL_RELEASE_SHA="7537540da3c4331cfdd2493971f112bcd5e5a42b"
+ALLOW_OLDER=0
 EXPECTED_GENESIS="061a052d49607ff8f4b306c75d622ebd230cff4ec3a45a6dffc2f7738d4b20de"
 MINE=0
 
@@ -44,6 +45,7 @@ warn() { printf '\033[33mnote:\033[0m %s\n' "$1"; }
 for arg in "$@"; do
     case "$arg" in
         --mine) MINE=1 ;;
+        --allow-older) ALLOW_OLDER=1 ;;
         -h|--help)
             sed -n '2,20p' "$0"
             exit 0
@@ -72,6 +74,22 @@ if ! command -v cargo >/dev/null; then
     . "$HOME/.cargo/env"
 fi
 command -v cargo >/dev/null || die "cargo still not on PATH"
+
+# A copy of this script taken from an older release tag pins that older
+# release. Before building, compare the pin with the release the project
+# currently publishes and stop on a mismatch (audit U01): a node on an old
+# release stops following the network at the next upgrade height.
+CURRENT_STABLE="$(curl -fsSL --max-time 15 https://nightfallcoin.org/releases.json 2>/dev/null \
+    | tr -d ' \n' | sed -n 's/.*"stable":"\([0-9][0-9.]*\)".*/\1/p')" || CURRENT_STABLE=""
+if [ -z "$CURRENT_STABLE" ]; then
+    warn "could not read the current release from nightfallcoin.org — building the pinned $NIGHTFALL_RELEASE_TAG"
+elif [ "v$CURRENT_STABLE" != "$NIGHTFALL_RELEASE_TAG" ]; then
+    if [ "$ALLOW_OLDER" -eq 1 ]; then
+        warn "this installer pins $NIGHTFALL_RELEASE_TAG, the current release is v$CURRENT_STABLE (--allow-older given)"
+    else
+        die "this installer pins $NIGHTFALL_RELEASE_TAG, but the current release is v$CURRENT_STABLE. Download the current installer from https://nightfallcoin.org/scripts/ (or pass --allow-older if you really mean the old one)."
+    fi
+fi
 
 TOTAL_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
 info "memory: ${TOTAL_MB} MB"

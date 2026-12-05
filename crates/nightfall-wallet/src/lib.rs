@@ -205,9 +205,50 @@ pub struct HistoryEntry {
     pub failed: bool,
 }
 
+/// A send waiting for the chain: what it spends and, when known, what it
+/// creates.
+struct PendingSend {
+    txid: String,
+    spends: BTreeSet<[u8; 32]>,
+    creates: Option<BTreeSet<[u8; 32]>>,
+}
+
+impl PendingSend {
+    fn of(entry: &HistoryEntry) -> Self {
+        Self {
+            txid: entry.txid.clone(),
+            spends: entry.spent_commits.iter().copied().collect(),
+            creates: entry.created_commits(),
+        }
+    }
+
+    fn inputs_consumed(&self, spent: &BTreeSet<[u8; 32]>) -> bool {
+        !self.spends.is_empty() && self.spends.iter().all(|c| spent.contains(c))
+    }
+
+    /// Whether this send's own outputs are among `seen`. A send recorded by
+    /// an older version has no transaction on record and keeps the old rule.
+    fn created_seen(&self, seen: &BTreeSet<[u8; 32]>) -> bool {
+        match &self.creates {
+            Some(created) => created.iter().any(|c| seen.contains(c)),
+            None => true,
+        }
+    }
+}
+
 impl HistoryEntry {
     pub fn is_pending(&self) -> bool {
         self.height.is_none() && !self.failed
+    }
+
+    /// Commitments of the outputs this send created, when the signed
+    /// transaction is on record. Seeing the inputs consumed is not enough to
+    /// call a send confirmed — another transaction may have spent them — so
+    /// the send must also have put one of these on the chain (audit R07).
+    fn created_commits(&self) -> Option<BTreeSet<[u8; 32]>> {
+        let raw = self.raw.as_deref()?;
+        let tx: Transaction = serde_json::from_str(raw).ok()?;
+        Some(tx.outputs.iter().map(|o| o.commit.0).collect())
     }
 
     /// Pending, imported from a backup, and therefore not acted on alone.
@@ -421,7 +462,7 @@ impl Wallet {
             !vault_required(datadir, seed_name)?,
             "Encrypted wallet or interrupted vault migration found. Open the vault; plaintext fallback and replacement seeds are disabled."
         );
-        fs::create_dir_all(datadir)?;
+        create_private_dir(datadir)?;
         let seed_path = datadir.join(seed_name);
         let db_path = datadir.join(format!("{seed_name}.outputs.json"));
         let mut seed_present = match fs::symlink_metadata(&seed_path) {
@@ -670,7 +711,10 @@ impl Wallet {
             return Ok(());
         }
         let tmp = self.db_path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&self.db)?)?;
+        // Private from the first byte: the file holds blinding factors, and
+        // `fs::write` created it with whatever the umask allowed until the
+        // rename (audit R09).
+        write_private_file(&tmp, &serde_json::to_vec_pretty(&self.db)?)?;
         fs::rename(&tmp, &self.db_path)?;
         // The output file contains blinding factors — treat it as secret.
         let _ = nightfall_storage::harden_permissions(&self.db_path);
@@ -815,11 +859,12 @@ impl Wallet {
                 seen.insert(candidate.commit.0),
                 "Duplicate scan output commitment."
             );
-            // Encrypted amount (8), blind (32), memo (64), AEAD tag (16).
-            anyhow::ensure!(
-                candidate.payload.len() == 120,
-                "Invalid scan output payload length."
-            );
+            // No length check on the payload: this wallet writes 120 bytes,
+            // but any output on the chain is in the page, and from the 2.0
+            // upgrade a valid one may carry up to 256 (before it, any). One
+            // foreign output of another length refused the whole page and
+            // stopped every browser scan behind it (audit R04). An output
+            // that is not ours simply does not decrypt.
             for point in [
                 candidate.commit.0,
                 candidate.ephemeral_pk,
@@ -891,25 +936,24 @@ impl Wallet {
             }
         }
         let mut new_history: Vec<HistoryEntry> = Vec::new();
-        let pending: Vec<(String, BTreeSet<[u8; 32]>)> = self
+        let pending: Vec<PendingSend> = self
             .db
             .history
             .iter()
             .filter(|e| e.is_pending() && e.direction == Direction::Sent)
-            .map(|e| (e.txid.clone(), e.spent_commits.iter().copied().collect()))
+            .map(PendingSend::of)
             .collect();
         let mut confirmed: Vec<(String, u64, u64)> = Vec::new();
+        let mut conflicted: Vec<String> = Vec::new();
+        let page_outputs: BTreeSet<[u8; 32]> = outputs
+            .iter()
+            .filter_map(|o| o.as_candidate().map(|c| c.commit.0))
+            .collect();
 
         for out in outputs {
             let Some(cand) = out.as_candidate() else {
                 continue;
             };
-            if spent_commits
-                .iter()
-                .any(|c| pending.iter().any(|(_, s)| s.contains(c)))
-            {
-                // fall through — confirmation checked below
-            }
             if known.contains(&cand.commit.0) {
                 continue;
             }
@@ -949,13 +993,18 @@ impl Wallet {
             }
         }
 
-        for (txid, commits) in &pending {
-            if !commits.is_empty() && commits.iter().all(|c| spent_commits.contains(c)) {
-                let h = outputs.iter().map(|o| o.height).max().unwrap_or(scanned_to);
-                let ts = outputs.iter().map(|o| o.timestamp).max().unwrap_or(0);
-                confirmed.push((txid.clone(), h, ts));
+        for send in &pending {
+            if send.inputs_consumed(&spent_commits) {
+                if send.created_seen(&page_outputs) {
+                    let h = outputs.iter().map(|o| o.height).max().unwrap_or(scanned_to);
+                    let ts = outputs.iter().map(|o| o.timestamp).max().unwrap_or(0);
+                    confirmed.push((send.txid.clone(), h, ts));
+                } else {
+                    conflicted.push(send.txid.clone());
+                }
             }
         }
+        self.mark_conflicted(&conflicted);
 
         for o in self.db.outputs.iter_mut() {
             if spent_commits.contains(&o.commit.0) {
@@ -1178,13 +1227,14 @@ impl Wallet {
         // to the pending history entry that is waiting for them. Aggregation
         // removes transaction identity from the chain, so a send is confirmed
         // by observing its *inputs* consumed — not by finding a txid.
-        let pending: Vec<(String, BTreeSet<[u8; 32]>)> = self
+        let pending: Vec<PendingSend> = self
             .db
             .history
             .iter()
             .filter(|e| e.is_pending() && e.direction == Direction::Sent)
-            .map(|e| (e.txid.clone(), e.spent_commits.iter().copied().collect()))
+            .map(PendingSend::of)
             .collect();
+        let mut conflicted: Vec<String> = Vec::new();
 
         for block in blocks {
             highest = highest.max(block.header.height.0);
@@ -1195,16 +1245,22 @@ impl Wallet {
             }
 
             // Which of our pending sends did this block settle?
-            for (txid, commits) in &pending {
-                if !commits.is_empty()
-                    && commits.iter().all(|c| spent_commits.contains(c))
-                    && !confirmed.iter().any(|(t, _, _)| t == txid)
+            let block_outputs: BTreeSet<[u8; 32]> =
+                body.outputs.iter().map(|o| o.commit.0).collect();
+            for send in &pending {
+                if send.inputs_consumed(&spent_commits)
+                    && !confirmed.iter().any(|(t, _, _)| *t == send.txid)
+                    && !conflicted.contains(&send.txid)
                 {
-                    confirmed.push((
-                        txid.clone(),
-                        block.header.height.0,
-                        block.header.timestamp_unix,
-                    ));
+                    if send.created_seen(&block_outputs) {
+                        confirmed.push((
+                            send.txid.clone(),
+                            block.header.height.0,
+                            block.header.timestamp_unix,
+                        ));
+                    } else {
+                        conflicted.push(send.txid.clone());
+                    }
                 }
             }
 
@@ -1289,6 +1345,8 @@ impl Wallet {
         {
             self.reconcile_with(blocks, &spent_commits);
         }
+
+        self.mark_conflicted(&conflicted);
 
         // Promote pending sends to confirmed.
         for (txid, height, ts) in confirmed {
@@ -1961,6 +2019,19 @@ impl Wallet {
         self.save()
     }
 
+    /// Sends whose inputs were consumed by some other transaction: never
+    /// confirmed, never re-sent, kept in the history as failed — the coins
+    /// went elsewhere (audit R07).
+    fn mark_conflicted(&mut self, txids: &[String]) {
+        for e in
+            self.db.history.iter_mut().filter(|e| {
+                e.is_pending() && e.direction == Direction::Sent && txids.contains(&e.txid)
+            })
+        {
+            e.failed = true;
+        }
+    }
+
     /// Forget everything discovered and rescan.
     ///
     /// Rescans from the birth height, not from genesis: below it there is
@@ -2017,6 +2088,17 @@ impl Wallet {
             intent.tip_height,
             maturity,
         )?;
+        // Before anything is reserved or remembered: a payment the network
+        // will never relay must not be signed, or its inputs stay reserved
+        // and repeating the request returns the same refused transaction
+        // (audit U05). Same floor the node applies; nothing was changed yet.
+        let need = nightfall_consensus::min_relay_fee(&tx);
+        anyhow::ensure!(
+            intent.fee_darks >= need,
+            "The fee in this Air request ({}) is below what the network relays ({}). Nothing was signed.",
+            intent.fee_darks,
+            need
+        );
         candidate.record_send(&tx, intent.amount_darks, String::new())?;
         candidate.db.air_signed.insert(
             intent.nonce.clone(),
@@ -2028,6 +2110,43 @@ impl Wallet {
         self.adopt_scan_state(candidate)?;
         Ok(tx)
     }
+}
+
+/// Create a wallet folder owner-only (0700 on Unix). An existing folder is
+/// left as it is — it may be a data folder shared with the node.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Write `bytes` to a file that is owner-only (0600 on Unix) from creation
+/// on, and on disk before the call returns.
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn unix_secs() -> u64 {
@@ -2814,7 +2933,7 @@ mod tests {
             match kind {
                 0 => invalid[0].commit = "bad".into(),
                 1 => invalid[0].height = 2,
-                2 => invalid[0].payload = "00".into(),
+                2 => invalid[0].payload = "zz".into(),
                 3 => invalid[0].ephemeral_pk = "ff".repeat(32),
                 4 => invalid.push(invalid[0].clone()),
                 _ => invalid[0].output_pk = "bad".into(),
@@ -2828,6 +2947,30 @@ mod tests {
             .ingest_anchored_scan_page(&outputs, &["bad".into()], 0, 1, &first, &last)
             .is_err());
         assert_eq!(wallet.export_state().unwrap(), before);
+        // A valid foreign output of another payload length (up to 256 bytes
+        // from the 2.0 upgrade) is just not ours; it must not stop the scan.
+        {
+            let mut probe =
+                Wallet::in_memory(source.network, WalletKeys::from_seed(source.keys.seed), 0);
+            let mut mixed = outputs.clone();
+            let foreign = WalletKeys::generate();
+            let (other, _) =
+                nightfall_crypto::create_output(&foreign.address(), 5, "", b"nightfall:test")
+                    .unwrap();
+            let mut extra = mixed[0].clone();
+            extra.commit = hex::encode(other.commit.0);
+            extra.ephemeral_pk = hex::encode(other.ephemeral_pk);
+            extra.output_pk = hex::encode(other.output_pk);
+            extra.coinbase = false;
+            extra.payload = "ab".repeat(200);
+            mixed.push(extra);
+            assert_eq!(
+                probe
+                    .ingest_anchored_scan_page(&mixed, &[], 0, 1, &first, &last)
+                    .unwrap(),
+                1
+            );
+        }
         assert_eq!(
             wallet
                 .ingest_anchored_scan_page(&outputs, &[], 0, 1, &first, &last)
@@ -2921,6 +3064,21 @@ mod tests {
         assert_eq!(reopened.export_state().unwrap(), journal);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_new_wallet_folder_and_its_database_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("nf-private-{}-{}", std::process::id(), unix_secs()));
+        let dir = root.join("wallet");
+        let w = Wallet::open(&dir, NetworkId::Devnet, "test.seed").unwrap();
+        w.save().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&w.db_path), 0o600);
+        fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn air_answer_is_durable_idempotent_and_bound_to_the_entire_intent() {
         let (mut wallet, _, _) = pending_scan_fixture();
@@ -2933,11 +3091,20 @@ mod tests {
             network: NetworkId::Devnet,
             to: WalletKeys::from_seed([1; 32]).address(),
             amount_darks: 1000,
-            fee_darks: 10,
+            fee_darks: nightfall_types::DARKS_PER_NIGHT / 1_000,
             tip_height: 2000,
             nonce: "12".repeat(32),
             expires_unix: 5000,
         };
+        // Below the relay floor: refused before anything is reserved.
+        let untouched = wallet.export_state().unwrap();
+        let cheap = air::Intent {
+            fee_darks: 10,
+            nonce: "34".repeat(32),
+            ..intent.clone()
+        };
+        assert!(wallet.prepare_air_payment(&cheap, 10, 99).is_err());
+        assert_eq!(wallet.export_state().unwrap(), untouched);
         let signed = wallet.prepare_air_payment(&intent, 10, 100).unwrap();
         let mut reopened = Wallet::import_state(&wallet.export_state().unwrap()).unwrap();
         let retry = reopened.prepare_air_payment(&intent, 10, 101).unwrap();

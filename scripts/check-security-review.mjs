@@ -7,7 +7,8 @@ const current = read('website/public/audit/index.html');
 const archive = read('website/public/audit/2026-08-16/index.html');
 assert.match(current,/AI-assisted internal review/);
 assert.match(current,/277 passed · 9 explicitly ignored/);
-assert.match(current,/Mainnet atomic swaps remain disabled/);
+// Swap was withdrawn (docs/SWAP-WITHDRAWN.md); the page says so.
+assert.match(current,/atomic swaps now describes software that no longer exists/);
 assert.match(current,/not a fresh full-workspace test run/);
 assert.match(archive,/Historical review/);
 assert.equal(read('docs/AUDIT-2026-09-08.md'),read('website/public/audit/review-2026-09-08.txt'));
@@ -15,7 +16,9 @@ const publicRoot = new URL('website/public/',root);
 let checkedLinks=0, checkedPages=0;
 function crawl(directory) {
     for (const entry of readdirSync(directory,{withFileTypes:true})) {
-        if (['wallet','downloads'].includes(entry.name)) continue;
+        // wallet-origin is served from its own host (wallet.nightfallcoin.org), so its
+        // root-relative links do not resolve against this tree.
+        if (['wallet','wallet-origin','downloads'].includes(entry.name)) continue;
         const path = new URL(entry.name + (entry.isDirectory()?'/':''),directory);
         if (entry.isDirectory()) { crawl(path); continue; }
         if (!entry.name.endsWith('.html')) continue;
@@ -28,6 +31,12 @@ function crawl(directory) {
             const target = new URL(href, 'https://test.invalid/' + path.pathname.slice(publicRoot.pathname.length));
             if (['/network.json','/supply','/chain.json','/peers','/discord.json'].includes(target.pathname)) {
                 assert.ok(read('website/src/index.js').includes(`url.pathname === "${target.pathname}"`));
+                checkedLinks++;
+                continue;
+            }
+            // Worker routes for the supply API (listing sites read these).
+            if (/^\/api\/supply\/(circulating|total|max)$/.test(target.pathname)) {
+                assert.ok(read('website/src/index.js').includes(`"${target.pathname}":`));
                 checkedLinks++;
                 continue;
             }

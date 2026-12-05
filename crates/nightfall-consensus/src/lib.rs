@@ -1766,6 +1766,18 @@ impl Chain {
         if !self.ledger.hardening_active(self.next_height()) {
             return Ok(());
         }
+        // Shape before money: an output the next block may not carry is
+        // refused here, before a single proof is verified (audit R11).
+        if tx
+            .outputs
+            .iter()
+            .any(|o| o.payload.len() > nightfall_ledger::MAX_OUTPUT_PAYLOAD_BYTES)
+        {
+            return Err(format!(
+                "an output carries more than {} bytes of data",
+                nightfall_ledger::MAX_OUTPUT_PAYLOAD_BYTES
+            ));
+        }
         let need = min_relay_fee(tx);
         let paid = tx.checked_total_fee().unwrap_or(0);
         if paid < need {
@@ -1790,6 +1802,28 @@ impl Chain {
     pub fn precheck_tx_state(&self, tx: &Transaction) -> Result<(), ConsensusError> {
         self.ledger
             .check_tx_state(tx, self.next_height())
+            .map_err(|e| ConsensusError::Ledger(e.to_string()))
+    }
+
+    /// The keys `tx`'s input signatures must verify against for the next
+    /// block, and whether the binding key signatures are due. A lookup; the
+    /// verification itself needs no chain and runs without the node lock.
+    pub fn tx_input_keys(&self, tx: &Transaction) -> Result<(Vec<[u8; 32]>, bool), ConsensusError> {
+        self.ledger
+            .input_keys(tx, self.next_height())
+            .map_err(|e| ConsensusError::Ledger(e.to_string()))
+    }
+
+    /// [`precheck_tx_state`](Self::precheck_tx_state) for a transaction whose
+    /// input signatures were verified against `keys` already.
+    pub fn precheck_tx_state_verified(
+        &self,
+        tx: &Transaction,
+        keys: &[[u8; 32]],
+        checked_keys: bool,
+    ) -> Result<(), ConsensusError> {
+        self.ledger
+            .check_tx_state_verified(tx, self.next_height(), keys, checked_keys)
             .map_err(|e| ConsensusError::Ledger(e.to_string()))
     }
 
