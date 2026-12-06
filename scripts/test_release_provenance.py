@@ -118,5 +118,193 @@ class ReleaseProvenanceTests(unittest.TestCase):
             verify(self.folder, self.tag, "linux", run=Mock())
 
 
+
+    def test_nf_m06_rejects_trailing_newline(self):
+        signer = Mock(return_value=Mock(returncode=0, stderr=""))
+        commit = "a" * 40 + chr(10)
+
+        self.assertEqual(len(commit), 41)
+        self.assertEqual(ord(commit[-1]), 10)
+
+        with self.assertRaisesRegex(ValueError, "commit"):
+            verify(
+                self.folder,
+                self.tag,
+                "linux",
+                run=signer,
+                commit=commit,
+            )
+
+        signer.assert_not_called()
+
+    def test_nf_m06_rejects_other_invalid_commits(self):
+        malformed = (
+            "",
+            "a" * 39,
+            "a" * 41,
+            "A" * 40,
+            "g" * 40,
+            "a" * 40 + chr(13),
+            "a" * 40 + chr(0),
+            "a" * 40 + " ",
+            " " + "a" * 40,
+        )
+
+        for commit in malformed:
+            with self.subTest(commit=repr(commit)):
+                signer = Mock(
+                    return_value=Mock(returncode=0, stderr="")
+                )
+
+                with self.assertRaisesRegex(ValueError, "commit"):
+                    verify(
+                        self.folder,
+                        self.tag,
+                        "linux",
+                        run=signer,
+                        commit=commit,
+                    )
+
+                signer.assert_not_called()
+
+    def test_nf_m06_pins_every_release_artifact(self):
+        from check_release_provenance import REPO, WORKFLOW
+
+        commit = "0123456789abcdef" * 2 + "01234567"
+        tag = "v2.0.2"
+
+        self.assertEqual(len(commit), 40)
+
+        for platform in ("linux", "windows", "macos"):
+            with self.subTest(platform=platform):
+                folder = self.folder / platform
+                folder.mkdir()
+
+                binaries, sums = expected_assets(tag, platform)
+                entries = []
+
+                for name in binaries:
+                    payload = ("fixture: " + name).encode()
+                    (folder / name).write_bytes(payload)
+                    digest = hashlib.sha256(payload).hexdigest()
+                    entries.append(f"{digest}  {name}")
+
+                manifest = chr(10).join(entries) + chr(10)
+
+                (folder / sums).write_bytes(
+                    manifest.encode("ascii")
+                )
+
+                signer = Mock(
+                    return_value=Mock(returncode=0, stderr="")
+                )
+
+                verify(
+                    folder,
+                    tag,
+                    platform,
+                    run=signer,
+                    commit=commit,
+                )
+
+                files = [*binaries, sums]
+
+                self.assertEqual(signer.call_count, len(files))
+
+                for name, call in zip(files, signer.call_args_list):
+                    self.assertEqual(
+                        call.args[0],
+                        [
+                            "gh",
+                            "attestation",
+                            "verify",
+                            str(folder / name),
+                            "--repo",
+                            REPO,
+                            "--signer-workflow",
+                            WORKFLOW,
+                            "--source-ref",
+                            "refs/tags/" + tag,
+                            "--source-digest",
+                            commit,
+                        ],
+                    )
+
+    def test_nf_m06_rejects_different_attested_commit(self):
+        expected_commit = "1" * 40
+        attested_commit = "2" * 40
+
+        def simulated_verifier(command, **kwargs):
+            if "--source-digest" not in command:
+                return Mock(returncode=0, stderr="")
+
+            position = command.index("--source-digest")
+            requested = command[position + 1]
+
+            if requested == attested_commit:
+                return Mock(returncode=0, stderr="")
+
+            return Mock(
+                returncode=1,
+                stderr="source digest mismatch",
+            )
+
+        signer = Mock(side_effect=simulated_verifier)
+
+        with self.assertRaisesRegex(ValueError, "signed provenance"):
+            verify(
+                self.folder,
+                self.tag,
+                "linux",
+                run=signer,
+                commit=expected_commit,
+            )
+
+        self.assertEqual(signer.call_count, 1)
+
+    def test_nf_m06_cli_requires_and_forwards_commit(self):
+        import contextlib
+        import io
+        import sys
+        from unittest.mock import patch
+        from check_release_provenance import main
+
+        argv = [
+            "check_release_provenance.py",
+            "--tag", self.tag,
+            "--platform", "linux",
+            "--directory", str(self.folder),
+        ]
+
+        stderr = io.StringIO()
+
+        with patch.object(sys, "argv", argv):
+            with patch("check_release_provenance.verify") as verifier:
+                with contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as exc:
+                        main()
+
+                self.assertEqual(exc.exception.code, 2)
+                verifier.assert_not_called()
+
+        self.assertIn("--commit", stderr.getvalue())
+
+        commit = "3" * 40
+
+        with patch.object(
+            sys, "argv", argv + ["--commit", commit]
+        ):
+            with patch("check_release_provenance.verify") as verifier:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(), 0)
+
+                verifier.assert_called_once_with(
+                    str(self.folder),
+                    self.tag,
+                    "linux",
+                    commit=commit,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
