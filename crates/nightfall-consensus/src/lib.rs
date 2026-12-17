@@ -1827,6 +1827,17 @@ impl Chain {
             .map_err(|e| ConsensusError::Ledger(e.to_string()))
     }
 
+    /// The UTXO root as committed in the tip header. Every applied block's
+    /// header root was checked against the ledger, so this is the same value
+    /// as `ledger.utxo_root()` without recomputing the tree over every unspent
+    /// output — which status calls did under the node lock (audit NF-M-04).
+    pub fn committed_utxo_root(&self) -> Hash256 {
+        self.blocks
+            .last()
+            .map(|b| b.header.utxo_root)
+            .unwrap_or_else(|| self.ledger.utxo_root())
+    }
+
     /// Re-verify the global supply invariant.
     pub fn verify_supply(&self) -> Result<(), ConsensusError> {
         self.ledger

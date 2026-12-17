@@ -51,24 +51,33 @@ pub fn sign(secret: &Scalar, generator: &RistrettoPoint, msg: &[u8]) -> SchnorrS
     // The nonce still mixes the secret and the message.
     let _ = OsRng.try_fill_bytes(&mut entropy);
 
-    let k = {
-        let a = hash_multi(
+    // Nonce material is wiped once used (audit NF-L-02): with the nonce and
+    // one signature, anyone who later reads this memory has the key.
+    use zeroize::Zeroize;
+    let mut k = {
+        let mut a = hash_multi(
             b"nightfall:schnorr:nonce",
             &[secret.as_bytes(), msg, &entropy, b"k0"],
         );
-        let b = hash_multi(
+        let mut b = hash_multi(
             b"nightfall:schnorr:nonce",
             &[secret.as_bytes(), msg, &entropy, b"k1"],
         );
         let mut wide = [0u8; 64];
         wide[..32].copy_from_slice(&a.0);
         wide[32..].copy_from_slice(&b.0);
-        Scalar::from_bytes_mod_order_wide(&wide)
+        let k = Scalar::from_bytes_mod_order_wide(&wide);
+        wide.zeroize();
+        a.0.zeroize();
+        b.0.zeroize();
+        k
     };
+    entropy.zeroize();
 
     let r_point = (generator * k).compress();
     let e = challenge(&r_point, &public, msg);
     let s = k + e * secret;
+    k.zeroize();
 
     SchnorrSig {
         r: r_point.to_bytes(),

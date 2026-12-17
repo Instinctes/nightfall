@@ -389,9 +389,13 @@ fn handle_client(
         let req: RpcReq = match serde_json::from_str(text.trim()) {
             Ok(r) => r,
             Err(e) => {
+                // Close on the first line that is not a request. Skipping it
+                // let a browser's cross-site text/plain POST reach the RPC:
+                // the HTTP request line and headers were each refused, then
+                // the body ran as a request (audit NF-M-03).
                 let res = err(format!("bad json: {e}"), json!(null));
                 writeln!(writer, "{}", serde_json::to_string(&res)?)?;
-                continue;
+                break;
             }
         };
         if let Some(t) = &token {
@@ -464,7 +468,7 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
                 "burned_fees": chain.ledger.supply.total_burned_darks,
                 "circulating": chain.ledger.supply.circulating(),
                 "utxos": chain.ledger.utxos.len(),
-                "utxo_root": chain.ledger.utxo_root().to_hex(),
+                "utxo_root": chain.committed_utxo_root().to_hex(),
                 "supply_invariant_ok": supply_ok,
                 "mempool": g.mempool.len(),
                 "peers": g.sessions.len(),
@@ -555,7 +559,7 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
             let g = state.lock().unwrap();
             ok(
                 json!({
-                    "utxo_root": g.chain.ledger.utxo_root().to_hex(),
+                    "utxo_root": g.chain.committed_utxo_root().to_hex(),
                     "kernel_sum": g.chain.ledger.kernel_sum().to_hex(),
                     "blocks": g.chain.block_count(),
                 }),

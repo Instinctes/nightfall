@@ -48,6 +48,8 @@ jobs:
           ref: ${{ github.ref }}
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.98.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # The tests gate the release. Shipping a binary from a tree that fails
@@ -135,6 +137,8 @@ jobs:
           ref: ${{ github.ref }}
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.98.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install GUI dependencies
@@ -197,6 +201,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: 1.98.0
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -289,7 +294,8 @@ jobs:
         run: |
           for PLATFORM in windows linux macos; do
             python3 scripts/check_release_provenance.py \
-              --tag "$GITHUB_REF_NAME" --platform "$PLATFORM" --directory "dist/$PLATFORM"
+              --tag "$GITHUB_REF_NAME" --platform "$PLATFORM" --commit "$GITHUB_SHA" \
+              --directory "dist/$PLATFORM"
           done
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

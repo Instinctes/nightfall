@@ -1962,7 +1962,7 @@ impl NodeHandle {
             difficulty: g.chain.next_difficulty(),
             total_work: g.chain.total_work,
             utxos: g.chain.ledger.utxos.len(),
-            utxo_root: g.chain.ledger.utxo_root().to_hex(),
+            utxo_root: g.chain.committed_utxo_root().to_hex(),
             supply_ok: !loading && g.chain.verify_supply().is_ok(),
             hashes_total: g.hashes_total.load(Ordering::Relaxed),
             blocks_found: g.blocks_found.load(Ordering::Relaxed),
@@ -3776,6 +3776,80 @@ fn pushed_block_pow(state: &SharedState, block: &Block) -> PushedPow {
     }
 }
 
+/// Whether a block that did not extend our tip is worth a proof-of-work hash.
+#[derive(Debug, PartialEq, Eq)]
+enum BranchCandidate {
+    /// Its parent is a recent block of ours or already in the branch buffer.
+    Yes,
+    /// Parent unknown: not a branch we can use. Dropped, not counted — an
+    /// honest peer on another fork sends these too.
+    Orphan,
+    /// Cannot be valid under any parent (difficulty zero). Counts against
+    /// the peer.
+    Malformed,
+}
+
+/// Cheap checks under the lock, no hashing of proof of work.
+fn branch_candidate(g: &NodeInner, block: &Block) -> BranchCandidate {
+    branch_candidate_in(&g.chain, &g.branch, block)
+}
+
+fn branch_candidate_in(
+    chain: &Chain,
+    branch: &HashMap<[u8; 32], Block>,
+    block: &Block,
+) -> BranchCandidate {
+    if block.header.difficulty == 0 || block.header.height.0 == 0 {
+        return BranchCandidate::Malformed;
+    }
+    let parent = block.header.prev_hash;
+    let parent_height = block.header.height.0 - 1;
+    let tip = chain.tip_height().map(|h| h.0).unwrap_or(0);
+    let window = nightfall_consensus::MAX_REORG_DEPTH as u64 + 1;
+    if parent_height <= tip && tip - parent_height < window && parent_height >= chain.first_height {
+        let idx = (parent_height - chain.first_height) as usize;
+        if chain.blocks.get(idx).is_some_and(|b| b.hash() == parent) {
+            return BranchCandidate::Yes;
+        }
+    }
+    if branch.values().any(|b| b.hash() == parent) {
+        return BranchCandidate::Yes;
+    }
+    BranchCandidate::Orphan
+}
+
+/// Branch blocks a peer may make this node hash: a burst for a real fork,
+/// then one every five seconds. Honest branch blocks arrive at block pace.
+struct PowBudget {
+    tokens: f64,
+    last: Instant,
+}
+
+impl PowBudget {
+    const BURST: f64 = 32.0;
+    const PER_SECOND: f64 = 0.2;
+
+    fn new() -> Self {
+        Self {
+            tokens: Self::BURST,
+            last: Instant::now(),
+        }
+    }
+
+    fn take(&mut self, cost: u64) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.last).as_secs_f64() * Self::PER_SECOND;
+        self.tokens = (self.tokens + refill).min(Self::BURST);
+        self.last = now;
+        if self.tokens >= cost as f64 {
+            self.tokens -= cost as f64;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Verification work a transaction costs, in proof-sized units.
 fn tx_cost(tx: &Transaction) -> u64 {
     (tx.inputs.len() + tx.outputs.len() + tx.kernels.len()).max(1) as u64
@@ -3825,6 +3899,7 @@ fn peer_io_loop(
 ) -> anyhow::Result<()> {
     let introduced_at = std::time::Instant::now();
     let mut tx_budget = TxBudget::new();
+    let mut branch_pow_budget = PowBudget::new();
     let mut bad_blocks = 0u32;
     loop {
         if shutdown.is_requested() {
@@ -4005,9 +4080,41 @@ fn peer_io_loop(
                     // A branch block must at least carry valid work for the
                     // difficulty it claims; that hash is paid for here, without
                     // the lock, and counts against the peer when it fails.
-                    let params = state.lock().map(|g| g.chain.pow_params()).ok();
-                    if let Some(params) = params {
-                        if pow.is_none() && !block.pow_is_valid(params) {
+                    //
+                    // Everything cheap comes first (audit NF-H-02): a block
+                    // whose parent is neither a recent block of ours nor one
+                    // in the branch buffer is dropped without hashing — until
+                    // 2.0.1 a made-up parent still bought a 32 MiB hash. A
+                    // claimed difficulty of zero is malformed, not "easy".
+                    // And branch hashing has its own per-peer budget.
+                    if pow.is_none() {
+                        let candidate = state
+                            .lock()
+                            .ok()
+                            .map(|g| (branch_candidate(&g, &block), g.chain.pow_params()));
+                        let Some((verdict, params)) = candidate else {
+                            continue;
+                        };
+                        match verdict {
+                            BranchCandidate::Orphan => continue,
+                            BranchCandidate::Malformed => {
+                                bad_blocks += 1;
+                                if bad_blocks >= MAX_BAD_BLOCKS_PER_PEER {
+                                    return Err(anyhow::anyhow!(
+                                        "peer keeps sending malformed blocks"
+                                    ));
+                                }
+                                continue;
+                            }
+                            BranchCandidate::Yes => {}
+                        }
+                        if !branch_pow_budget.take(1) {
+                            tracing::debug!(
+                                "{peer_label}: branch proof-of-work budget spent; block {height} ignored"
+                            );
+                            continue;
+                        }
+                        if !block.pow_is_valid(params) {
                             bad_blocks += 1;
                             if bad_blocks >= MAX_BAD_BLOCKS_PER_PEER {
                                 return Err(anyhow::anyhow!(
@@ -5071,6 +5178,11 @@ fn fetch_blocks_from(
 /// catching up, however far behind it is, never reaches this.
 pub const MAX_CATCHUP_WAIT_SECS: u64 = 600;
 
+/// A tip at most this old counts as current for [`mining_should_wait`]:
+/// a node there is mining at today's difficulty, not forking off from the
+/// past. An hour is 240 blocks at the 15-second target.
+pub const RECENT_TIP_SECS: u64 = 3_600;
+
 /// Wall-clock gap that means the process was frozen (laptop lid).
 ///
 /// A healthy ticker writes once a second. Sixty seconds of silence is not a
@@ -5098,6 +5210,12 @@ fn catchup_behind(inner: &NodeInner) -> Option<u64> {
         inner.best_peer_height,
         inner.best_peer_seen,
         inner.behind_since,
+        inner
+            .chain
+            .blocks
+            .last()
+            .map(|b| b.header.timestamp_unix)
+            .unwrap_or(0),
         now_unix(),
     )
 }
@@ -5111,12 +5229,14 @@ fn catchup_behind(inner: &NodeInner) -> Option<u64> {
 /// will never take. Genesis (empty chain) may mine — a network of one has to
 /// start. After [`MAX_CATCHUP_WAIT_SECS`] we mine anyway so an isolated node
 /// is not bricked.
+#[allow(clippy::too_many_arguments)]
 pub fn mining_should_wait(
     block_count: u64,
     our_height: u64,
     best_peer_height: u64,
     best_peer_seen: u64,
     behind_since: u64,
+    tip_time: u64,
     now: u64,
 ) -> Option<u64> {
     let peer_fresh =
@@ -5135,7 +5255,17 @@ pub fn mining_should_wait(
     if best_peer_height <= our_height {
         return None;
     }
-    // No catch-up escape here on purpose.
+    // A claim nobody backs with blocks (audit NF-H-03). Any peer can say any
+    // height in Hello, Status or InvBlock, and repeat it inside the TTL, so a
+    // claim alone held a miner forever. `behind_since` moves with every block
+    // we apply; when nothing arrived for MAX_CATCHUP_WAIT_SECS while our own
+    // tip is recent, the claim is not a sync in progress — mine. A node whose
+    // tip is old is really behind and keeps waiting, as explained below.
+    let tip_recent = tip_time > 0 && now.saturating_sub(tip_time) <= RECENT_TIP_SECS;
+    if tip_recent && now.saturating_sub(behind_since) > MAX_CATCHUP_WAIT_SECS {
+        return None;
+    }
+    // No catch-up escape here for a stale tip, on purpose.
     //
     // MAX_CATCHUP_WAIT_SECS exists so an ISOLATED node is not bricked, and
     // isolation is already decided above by `peer_fresh`. Reaching this point
@@ -5883,5 +6013,72 @@ mod post_activation_fork_choice_property_tests {
                 assert_eq!(shorter_peer_action(peer, ancestor), expected);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod branch_candidate_tests {
+    use super::*;
+    use nightfall_crypto::WalletKeys;
+
+    #[test]
+    fn only_a_block_with_a_known_recent_parent_is_worth_a_hash() {
+        // NF-H-02: until 2.0.1 a made-up parent still bought a 32 MiB hash.
+        let mut chain = Chain::new_fair(NetworkId::Devnet).unwrap();
+        let miner = WalletKeys::from_seed([7; 32]).address();
+        for i in 0..4u64 {
+            chain
+                .mine_block(&miner, vec![], 1_800_000_000 + i * 15)
+                .unwrap();
+        }
+        let branch = HashMap::new();
+        let tip = chain.blocks.last().unwrap().clone();
+
+        // A sibling of our tip: its parent is a recent block of ours.
+        let mut sibling = tip.clone();
+        sibling.header.nonce ^= 1;
+        assert_eq!(
+            branch_candidate_in(&chain, &branch, &sibling),
+            BranchCandidate::Yes
+        );
+
+        // Same block on a parent nobody has: dropped without a hash.
+        let mut orphan = tip.clone();
+        orphan.header.prev_hash = nightfall_types::Hash256([0xab; 32]);
+        assert_eq!(
+            branch_candidate_in(&chain, &branch, &orphan),
+            BranchCandidate::Orphan
+        );
+
+        // Difficulty zero is malformed whatever the parent.
+        let mut free = sibling.clone();
+        free.header.difficulty = 0;
+        assert_eq!(
+            branch_candidate_in(&chain, &branch, &free),
+            BranchCandidate::Malformed
+        );
+
+        // A child of a block already in the branch buffer is a candidate.
+        let mut buffered = HashMap::new();
+        buffered.insert(sibling.header.prev_hash.0, sibling.clone());
+        let mut child = tip.clone();
+        child.header.height = nightfall_types::Height(tip.header.height.0 + 1);
+        child.header.prev_hash = sibling.hash();
+        assert_eq!(
+            branch_candidate_in(&chain, &buffered, &child),
+            BranchCandidate::Yes
+        );
+    }
+
+    #[test]
+    fn the_branch_hash_budget_runs_out() {
+        let mut budget = PowBudget::new();
+        let mut granted = 0;
+        for _ in 0..100 {
+            if budget.take(1) {
+                granted += 1;
+            }
+        }
+        assert_eq!(granted, PowBudget::BURST as usize);
     }
 }
