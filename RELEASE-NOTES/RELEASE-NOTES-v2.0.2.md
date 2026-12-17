@@ -2,10 +2,10 @@
 
 **Please update every node and miner before block 720,000.** 2.0.2 keeps the
 2.0.0 network upgrade exactly as it is — same height, same rules — and closes
-two ways in which a single peer could tie up a node, found by a second outside
-review of 2.0.1. Nodes on 2.0.0, 2.0.1 and 2.0.2 agree on every block. None of
-the issues could create coins, spend someone else's coins or reveal amounts or
-addresses.
+ways in which a single peer or request could tie up or crash a node: two found
+by a second outside review of 2.0.1, one in the JSON parser. Nodes on 2.0.0,
+2.0.1 and 2.0.2 agree on every block. None of the issues could create coins,
+spend someone else's coins or reveal amounts or addresses.
 
 Supply, emission, block reward, block time, proof of work, the wallet file and
 the data folder are unchanged.
@@ -34,6 +34,14 @@ the data folder are unchanged.
 - `status` and `get_utxo_root` return the UTXO root committed in the tip
   header instead of recomputing it over every unspent output under the node
   lock.
+
+**JSON parser update (serde_json 1.0.157)**
+- A crafted JSON request could exhaust the stack while being parsed into a
+  generic value (RUSTSEC-2026-0650). The node's RPC and the public phone API
+  parse request parameters that way, so one request could crash a node with
+  a public light API. Two further serde_json advisories (RUSTSEC-2026-0649,
+  -0659) concern features this code does not use; they are fixed by the same
+  update.
 
 **Smaller items**
 - Signature nonces are wiped from memory after use.
