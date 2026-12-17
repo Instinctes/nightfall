@@ -98,7 +98,7 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def verify(folder, tag, platform, run=subprocess.run, commit=None):
-    if commit is not None and not COMMIT_RE.match(commit):
+    if commit is not None and not COMMIT_RE.fullmatch(commit):
         raise ValueError("commit must be a full 40-character lowercase hex SHA")
     folder = Path(folder)
     binaries, sums = expected_assets(tag, platform)
