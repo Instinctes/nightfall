@@ -24,8 +24,8 @@ def validate_policy(source):
     revision = 'SOURCE_REV="$(git -C "$BUILD/nightfall" rev-parse --verify HEAD)"'
     lock = 'LOCK_SHA="$(sha256sum "$BUILD/nightfall/Cargo.lock" | awk \'{print $1}\')"'
     revisions = [
-        ('NIGHTFALL_RELEASE_TAG="v2.0.1"', "pinned release tag"),
-        ('NIGHTFALL_RELEASE_SHA="bb41bf9469b1203e302a10061104780de797cc6b"', "pinned release commit"),
+        ('NIGHTFALL_RELEASE_TAG="v2.0.2"', "pinned release tag"),
+        ('NIGHTFALL_RELEASE_SHA="a3e8225a54fbf92262ffb584866b2d5bf20019ff"', "pinned release commit"),
         ('[ "$SOURCE_REV" = "$NIGHTFALL_RELEASE_SHA" ] || die "release tag does not match pinned commit"', "fail-closed tag verification"),
         (clone, "source clone"),
         (revision, "Git revision capture"),
