@@ -9,7 +9,7 @@ use nightfall_types::{Hash256, NetworkId, MAX_MESSAGE_BYTES, WIRE_VERSION};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Never request more than this many blocks in one round trip.
 pub const MAX_BLOCKS_PER_REQUEST: usize = 128;
@@ -628,8 +628,63 @@ pub fn write_msg_mode(stream: &mut TcpStream, msg: &PeerMsg, compact: bool) -> s
 pub fn read_msg(reader: &mut BufReader<TcpStream>) -> std::io::Result<PeerMsg> {
     let mut limited = reader.take(MAX_MESSAGE_BYTES as u64 + 1);
     let mut buf = Vec::with_capacity(4096);
-    let n = limited.read_until(b'\n', &mut buf)?;
+    limited.read_until(b'\n', &mut buf)?;
+    decode_frame(&buf)
+}
 
+/// [`read_msg`], but over at `deadline` however the bytes arrive.
+///
+/// A socket read timeout starts again with every byte, so a peer that sends
+/// one now and then can keep a plain `read_msg` waiting for hours. After an
+/// error the stream may stand in the middle of a message: do not read on.
+pub fn read_msg_by(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> std::io::Result<PeerMsg> {
+    let usual = reader.get_ref().read_timeout();
+    let line = read_line_by(reader, deadline);
+    if let Ok(usual) = usual {
+        let _ = reader.get_ref().set_read_timeout(usual);
+    }
+    decode_frame(&line?)
+}
+
+fn read_line_by(reader: &mut BufReader<TcpStream>, deadline: Instant) -> std::io::Result<Vec<u8>> {
+    let mut line = Vec::with_capacity(4096);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        if reader.buffer().is_empty() {
+            // macOS refuses this on a socket the peer has closed. What it
+            // sent before is still there to be read, and no read blocks then.
+            let _ = reader.get_ref().set_read_timeout(Some(left));
+        }
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(std::io::ErrorKind::TimedOut.into())
+            }
+            Err(e) => return Err(e),
+        };
+        let end = chunk.iter().position(|b| *b == b'\n').map(|i| i + 1);
+        // One byte more than allowed is enough to know that it is too long.
+        let room = MAX_MESSAGE_BYTES + 1 - line.len();
+        let take = end.unwrap_or(chunk.len()).min(room);
+        let done = take == 0 || end.is_some() || take == room;
+        line.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if done {
+            return Ok(line);
+        }
+    }
+}
+
+/// One line as read from the socket, newline included, to a message.
+fn decode_frame(buf: &[u8]) -> std::io::Result<PeerMsg> {
+    let n = buf.len();
     if n == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -649,7 +704,7 @@ pub fn read_msg(reader: &mut BufReader<TcpStream>) -> std::io::Result<PeerMsg> {
         ));
     }
 
-    let text = std::str::from_utf8(&buf)
+    let text = std::str::from_utf8(buf)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 message"))?;
     decode_wire_text(text.trim())
 }
@@ -660,14 +715,98 @@ pub fn read_msg(reader: &mut BufReader<TcpStream>) -> std::io::Result<PeerMsg> {
 /// into the typed message: no generic tree, at most twice the line in memory,
 /// and all compact decodes together stay within one shared budget.
 pub fn decode_wire_text(text: &str) -> std::io::Result<PeerMsg> {
-    let bad =
-        |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string());
     if !text.contains("\"hex:") {
-        return serde_json::from_str(text).map_err(bad);
+        return parse_message(text.as_bytes());
     }
     let _permit = DecodePermit::acquire(text.len().saturating_mul(3));
-    let plain = expand_json(text.as_bytes())?;
-    serde_json::from_slice(&plain).map_err(bad)
+    parse_message(&expand_json(text.as_bytes())?)
+}
+
+/// Longest message that is neither blocks, nor a transaction, nor addresses.
+/// All of them are a few hundred bytes.
+const MAX_SMALL_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Plain JSON to a message, using about as much memory as the message holds.
+///
+/// To read a tagged enum, serde keeps all of its fields in a generic form until
+/// it has seen the tag: 32 bytes for every number, and byte arrays are written
+/// as numbers. One frame of 4 MiB became a few hundred megabytes that way. So
+/// the tag is read first, and everything that may be large straight into its
+/// own type. What is accepted stays the same.
+fn parse_message(json: &[u8]) -> std::io::Result<PeerMsg> {
+    #[derive(Deserialize)]
+    struct Tag {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    #[derive(Deserialize)]
+    struct BlocksOnly {
+        blocks: Vec<Block>,
+    }
+    #[derive(Deserialize)]
+    struct BlockOnly {
+        block: Block,
+    }
+    #[derive(Deserialize)]
+    struct TxOnly {
+        tx: Transaction,
+    }
+    #[derive(Deserialize)]
+    struct PeersOnly {
+        #[serde(deserialize_with = "first_addrs")]
+        addrs: Vec<String>,
+    }
+    fn read<'a, T: Deserialize<'a>>(json: &'a [u8]) -> std::io::Result<T> {
+        serde_json::from_slice(json).map_err(|e| wire_err(&e.to_string()))
+    }
+
+    Ok(match read::<Tag>(json)?.kind.as_str() {
+        "blocks" => PeerMsg::Blocks {
+            blocks: read::<BlocksOnly>(json)?.blocks,
+        },
+        "block" => PeerMsg::Block {
+            block: read::<BlockOnly>(json)?.block,
+        },
+        "tx" => PeerMsg::Tx {
+            tx: read::<TxOnly>(json)?.tx,
+        },
+        "peers" => PeerMsg::Peers {
+            addrs: read::<PeersOnly>(json)?.addrs,
+        },
+        _ if json.len() > MAX_SMALL_MESSAGE_BYTES => {
+            return Err(wire_err("peer message is longer than its kind can be"))
+        }
+        _ => read(json)?,
+    })
+}
+
+/// The first [`MAX_PEERS_PER_MSG`] addresses. Nobody looks at more, and an
+/// empty string takes eight times as much memory as it does on the wire.
+fn first_addrs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    struct Few;
+    impl<'de> serde::de::Visitor<'de> for Few {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of addresses")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut list: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut addrs = Vec::new();
+            while addrs.len() < MAX_PEERS_PER_MSG {
+                match list.next_element()? {
+                    Some(addr) => addrs.push(addr),
+                    None => return Ok(addrs),
+                }
+            }
+            while list.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(addrs)
+        }
+    }
+    d.deserialize_seq(Few)
 }
 
 /// Local Tor SOCKS by default. Opt out with `--proxy off`.
@@ -808,6 +947,9 @@ impl PeerIntro {
     }
 }
 
+/// Longest wait for `HelloOk` on a socket without a read timeout of its own.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(120);
+
 #[allow(clippy::too_many_arguments)]
 pub fn handshake(
     stream: &mut TcpStream,
@@ -835,7 +977,13 @@ pub fn handshake(
         },
     )?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    match read_msg(&mut reader)? {
+    // The answer as a whole gets the time a single read used to get.
+    let limit = stream
+        .read_timeout()
+        .ok()
+        .flatten()
+        .unwrap_or(HANDSHAKE_LIMIT);
+    match read_msg_by(&mut reader, Instant::now() + limit)? {
         PeerMsg::HelloOk {
             wire,
             network: net,
@@ -893,6 +1041,25 @@ pub fn request_blocks(
     from_height: u64,
     limit: usize,
 ) -> std::io::Result<Vec<Block>> {
+    request_blocks_from(stream, from_height, limit, None)
+}
+
+/// [`request_blocks`], over at `deadline` however slowly the peer answers.
+pub fn request_blocks_by(
+    stream: &mut TcpStream,
+    from_height: u64,
+    limit: usize,
+    deadline: Instant,
+) -> std::io::Result<Vec<Block>> {
+    request_blocks_from(stream, from_height, limit, Some(deadline))
+}
+
+fn request_blocks_from(
+    stream: &mut TcpStream,
+    from_height: u64,
+    limit: usize,
+    deadline: Option<Instant>,
+) -> std::io::Result<Vec<Block>> {
     let target = limit.min(MAX_BLOCKS_PER_REQUEST);
     if target == 0 {
         return Ok(Vec::new());
@@ -919,7 +1086,11 @@ pub fn request_blocks(
         let mut received = None;
 
         for _ in 0..MAX_INTERLEAVED {
-            match read_msg(&mut reader) {
+            let answer = match deadline {
+                Some(at) => read_msg_by(&mut reader, at),
+                None => read_msg(&mut reader),
+            };
+            match answer {
                 Ok(PeerMsg::Blocks { blocks }) => {
                     received = Some(blocks);
                     break;
