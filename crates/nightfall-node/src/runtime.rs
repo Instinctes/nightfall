@@ -16,7 +16,7 @@ use nightfall_p2p::{
 };
 use nightfall_storage::{now_unix, ChainStore};
 use nightfall_types::NetworkId;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+mod fork;
+pub use fork::{solo_run_over, SOLO_RUN_LIMIT};
 
 pub type SharedState = Arc<Mutex<NodeInner>>;
 
@@ -405,11 +408,27 @@ pub struct NodeInner {
     /// Whether the relay floor applied to the next block at the last tip
     /// change; see `sweep_mempool_for_relay_floor`.
     relay_floor_active: bool,
-    /// Peers whose heavier branch failed validation, and until when we do
-    /// not download it again. Separate from `last_reorg_fetch` on purpose:
-    /// that map is capped, and peers on old rules after a network upgrade
-    /// must not fill it and lock out a peer with a valid heavier branch.
-    pub invalid_branch_until: HashMap<String, u64>,
+    /// What comparing chains with each peer came to, and which heights peers
+    /// claim. Separate from `last_reorg_fetch` on purpose: that map is capped,
+    /// and peers on old rules after a network upgrade must not fill it and
+    /// lock out a peer with a valid heavier branch.
+    forks: fork::ForkBook,
+    /// Set while our chain is proven to be on a branch we cannot leave.
+    dead_branch: Option<fork::DeadBranch>,
+    /// Since when an unanswered fork question holds mining. 0 = none.
+    fork_hold_since: u64,
+    /// The peer whose blocks raised it.
+    fork_hold_by: Option<String>,
+    /// Set while a heavier branch is verified: our tip stands still until the
+    /// result is in, see `fork::TipFreeze`.
+    tip_frozen: Arc<AtomicBool>,
+    /// Highest of our blocks that a peer was seen to have.
+    confirmed_height: u64,
+    /// When a built-in seed last reported a current tip on our chain.
+    seed_agreed_at: u64,
+    /// Dial targets that turned out to be this node, and when to look again.
+    /// A seed is in its own seed list.
+    self_addrs: HashMap<String, u64>,
     /// Last time a 1-second ticker stored the wall clock. A jump larger than
     /// [`SLEEP_GAP_SECS`] means the process was frozen (lid closed). Mining
     /// must not resume on the stale tip.
@@ -466,13 +485,19 @@ pub struct NodeInner {
     /// Why the miner is producing nothing while it is switched on.
     ///
     /// 0 = hashing, 1 = holding off because a peer is ahead, 2 = the chain
-    /// will not give us a template. Before 0.8.4 all three looked identical
+    /// will not give us a template, 3 and 4 see [`IDLE_DEAD_BRANCH`] and
+    /// [`IDLE_SOLO_RUN`]. Before 0.8.4 all three looked identical
     /// from outside: "mining: on, hashrate: 0", and the only way to tell them
     /// apart was to read a log at the right second.
     pub mining_idle_reason: AtomicU8,
     /// `Some(n)` = keep only `n` full bodies. `None` = archive.
     pub prune_keep: Option<usize>,
 }
+
+/// `mining_idle_reason`: our chain is a dead branch; blocks on it are lost.
+pub(crate) const IDLE_DEAD_BRANCH: u8 = 3;
+/// `mining_idle_reason`: [`SOLO_RUN_LIMIT`] reached.
+pub(crate) const IDLE_SOLO_RUN: u8 = 4;
 
 /// Upper bound on buffered branch blocks. A fork deeper than this is past
 /// MAX_REORG_DEPTH territory anyway, and an unbounded map is somewhere a peer
@@ -559,11 +584,18 @@ impl NodeInner {
         }
     }
 
+    /// Our tip moved to a block that came from somebody else.
     fn bump_tip(&mut self) {
+        self.confirmed_height = self.chain.tip_height().map(|h| h.0).unwrap_or(0);
+        self.clear_fork_hold();
+        self.bump_own_tip();
+    }
+
+    /// Our tip moved to a block we mined. That says nothing about which chain
+    /// the network is on, so an open fork question stays open.
+    fn bump_own_tip(&mut self) {
         self.sweep_mempool_for_relay_floor();
         self.tip_epoch.fetch_add(1, Ordering::SeqCst);
-        self.stalled_on_fork.store(false, Ordering::SeqCst);
-        self.fork_rewind.store(0, Ordering::SeqCst);
         // Our chain moved, so whatever gap remains is being closed. Anything
         // that stops moving while a peer claims more is a fork, and the mining
         // hold-off gives up on it — see MAX_CATCHUP_WAIT_SECS.
@@ -572,6 +604,29 @@ impl NodeInner {
             *gen = gen.wrapping_add(1);
         }
         self.tip_notify.1.notify_all();
+    }
+
+    /// Replace our branch with a validated heavier one.
+    fn adopt_branch(&mut self, reorg: nightfall_consensus::SuffixReorg) -> bool {
+        if !self.chain.splice_suffix(reorg) {
+            return false;
+        }
+        // A reorg replaces the tip, and until 0.8.4 the mempool was never
+        // told. Anything the new branch had already mined stayed behind and
+        // then poisoned every block template — which is how one node stopped
+        // mining for hours while its log repeated "duplicate output
+        // commitment" once a second.
+        let dropped = self
+            .mempool
+            .unacceptable_ids(|tx| mempool_entry_still_ok(&self.chain, tx));
+        if !dropped.is_empty() {
+            let n = self.mempool.drop_ids(&dropped);
+            tracing::info!("reorg: dropped {n} mempool tx(s) the new branch invalidates");
+        }
+        self.branch.clear();
+        self.bump_tip();
+        let _ = self.persist();
+        true
     }
 
     /// When the next block is the first under the relay floor, entries the
@@ -954,6 +1009,9 @@ pub struct StatusSnap {
     pub reorg_in_flight: bool,
     pub best_peer_height: u64,
     pub fork_rewind: u64,
+    /// Blocks at our tip that no peer was seen to have. A few are normal while
+    /// mining; many mean this node is mining on its own.
+    pub unconfirmed_blocks: u64,
     /// Hashes per second over the last heartbeat. 0 when not mining.
     pub hashrate: u64,
     /// Empty while hashing. Otherwise why a switched-on miner is idle, so the
@@ -1120,6 +1178,7 @@ impl NodeHandle {
         let tip_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
         let mining_threads = Arc::new(AtomicUsize::new(initial_mining_threads()));
 
+        let confirmed_height = chain.tip_height().map(|h| h.0).unwrap_or(0);
         let inner = NodeInner {
             chain,
             mempool: Mempool::default(),
@@ -1180,7 +1239,14 @@ impl NodeHandle {
             reorg_in_flight: Arc::new(AtomicBool::new(false)),
             last_reorg_fetch: HashMap::new(),
             relay_floor_active: false,
-            invalid_branch_until: HashMap::new(),
+            forks: fork::ForkBook::default(),
+            dead_branch: None,
+            fork_hold_since: 0,
+            fork_hold_by: None,
+            tip_frozen: Arc::new(AtomicBool::new(false)),
+            confirmed_height,
+            seed_agreed_at: 0,
+            self_addrs: HashMap::new(),
             last_wall_tick: AtomicU64::new(now_unix()),
             confirmed_peers: HashSet::new(),
             suppressed_peers: HashSet::new(),
@@ -1452,11 +1518,7 @@ impl NodeHandle {
             g.branch.clear();
             g.ibd_buffer.clear();
             g.ibd_from = 0;
-            g.stalled_on_fork.store(false, Ordering::SeqCst);
-            g.fork_rewind.store(0, Ordering::SeqCst);
-            g.best_peer_height = 0;
-            g.best_peer_seen = 0;
-            g.behind_since = now_unix();
+            g.reset_fork_state();
             g.mempool = Mempool::default();
             g.bump_tip();
             (g.sessions.all(), backup)
@@ -1761,9 +1823,7 @@ impl NodeHandle {
             g.branch.clear();
             g.ibd_buffer.clear();
             g.ibd_from = next_needed_height(&g);
-            g.stalled_on_fork.store(false, Ordering::SeqCst);
-            g.fork_rewind.store(0, Ordering::SeqCst);
-            g.behind_since = now_unix();
+            g.reset_fork_state();
             // Whatever was waiting was checked against the old tip.
             g.mempool = Mempool::default();
             g.bump_tip();
@@ -1983,12 +2043,17 @@ impl NodeHandle {
             reorg_in_flight: reorging,
             best_peer_height,
             fork_rewind,
+            unconfirmed_blocks: if loading { 0 } else { g.unconfirmed_blocks() },
             mining_idle: if !mining_on {
                 ""
             } else {
                 match g.mining_idle_reason.load(Ordering::Relaxed) {
                     1 => "waiting to catch up with the network",
                     2 => "the chain will not give this node a block template",
+                    IDLE_DEAD_BRANCH => "this chain left the network's chain and needs a resync",
+                    IDLE_SOLO_RUN => {
+                        "no other node has the last blocks mined here; waiting for a peer"
+                    }
                     _ => "",
                 }
             },
@@ -2004,6 +2069,8 @@ impl NodeHandle {
             upnp,
             sync_hold: if loading {
                 SyncHold::Synced
+            } else if g.dead_branch.is_some() {
+                SyncHold::DeadBranch { gap: fork_rewind }
             } else {
                 classify_sync_hold(
                     stalled,
@@ -2138,7 +2205,27 @@ fn outbound_targets(state: &SharedState) -> Vec<String> {
         .collect();
     let confirmed: Vec<String> = g.confirmed_peers.iter().cloned().collect();
     let gossip: Vec<String> = g.peer_addrs.iter().cloned().collect();
-    outbound_dial_list(&seeds, &confirmed, &gossip, MAX_OUTBOUND_EXTRA)
+    let now = now_unix();
+    let mut targets = outbound_dial_list(&seeds, &confirmed, &gossip, MAX_OUTBOUND_EXTRA);
+    targets.retain(|addr| !g.self_addrs.get(addr).is_some_and(|until| now < *until));
+    targets
+}
+
+/// How long an address that led back to this node is left alone. Not forever:
+/// a DNS name can move to another machine.
+const SELF_DIAL_RETRY_SECS: u64 = 6 * 60 * 60;
+/// A session that lasted this long was a working one. The next dial starts
+/// with a clean slate instead of the backoff of the last failure.
+const SESSION_WORKED: Duration = Duration::from_secs(20);
+
+/// Remember that `addr` is this node. True the first time only.
+///
+/// Until 2.0.2 the dial was repeated every two seconds with a log line each:
+/// about 84,000 lines per seed name in two days.
+fn note_self_addr(self_addrs: &mut HashMap<String, u64>, addr: &str, now: u64) -> bool {
+    self_addrs
+        .insert(addr.to_string(), now.saturating_add(SELF_DIAL_RETRY_SECS))
+        .is_none()
 }
 
 /// Seeds first, then peers that already shook hands, then a short gossip
@@ -2213,6 +2300,7 @@ fn stay_connected(
             return;
         }
 
+        let dialled = Instant::now();
         match open_outbound_session(&state, &addr, &shutdown, &workers) {
             Ok(()) => {
                 backoff = Duration::from_millis(250);
@@ -2230,15 +2318,20 @@ fn stay_connected(
                 {
                     return;
                 }
-                if !msg.contains("self-dial") {
-                    if let Ok(mut g) = state.lock() {
-                        g.last_dial_error = Some(format!("{addr}: {msg}"));
+                if msg.contains("self-dial") {
+                    let first = state
+                        .lock()
+                        .map(|mut g| note_self_addr(&mut g.self_addrs, &addr, now_unix()))
+                        .unwrap_or(false);
+                    if first {
+                        tracing::info!("{addr} is this node; not dialling it");
                     }
+                    return;
                 }
-                if msg.contains("genesis mismatch")
-                    || msg.contains("network mismatch")
-                    || msg.contains("self-dial")
-                {
+                if let Ok(mut g) = state.lock() {
+                    g.last_dial_error = Some(format!("{addr}: {msg}"));
+                }
+                if msg.contains("genesis mismatch") || msg.contains("network mismatch") {
                     if msg.contains("genesis") || msg.contains("network") {
                         if let Ok(mut g) = state.lock() {
                             g.forget_incompatible(&addr);
@@ -2246,6 +2339,10 @@ fn stay_connected(
                     }
                     tracing::info!("outbound {addr} abandoned: {msg}");
                     return;
+                }
+                if dialled.elapsed() >= SESSION_WORKED {
+                    backoff = Duration::from_millis(250);
+                    fails = 0;
                 }
                 fails = fails.saturating_add(1);
                 if !is_seed && fails >= DIAL_GIVE_UP {
@@ -2316,7 +2413,6 @@ fn open_outbound_session(
         our_first,
     )?;
     let (peer_h, peer_tip) = (intro.height, intro.tip.clone());
-    note_peer_height(state, peer_h);
     // Remember who can answer for the whole chain. A pruned peer relays new
     // blocks perfectly well and cannot help anybody catch up.
     {
@@ -2331,6 +2427,7 @@ fn open_outbound_session(
         let mut g = state.lock().unwrap();
         g.mark_confirmed(addr.to_string());
         g.note_reachable(addr, now_unix());
+        g.note_peer_claim(addr, peer_h, now_unix());
     }
 
     let write_clone = stream.try_clone()?;
@@ -2352,7 +2449,7 @@ fn open_outbound_session(
     // that just opened Core is often tens of blocks behind; one GetBlocks
     // here, then the loop chains pages if the peer is still ahead. Claim a
     // unique slice so two new outbound peers do not fetch the same page.
-    if peer_covers_height(peer_h, next) || peer_tip != tip.to_hex() {
+    if peer_covers_height(peer_h, next) {
         let from_height = {
             let mut g = state.lock().unwrap();
             claim_ibd_from(&mut g)
@@ -2361,12 +2458,14 @@ fn open_outbound_session(
             from_height,
             limit: MAX_BLOCKS_PER_REQUEST,
         });
-    } else if peer_h < our_h {
-        // They are behind us. Push from their tip on this same session —
-        // do not do request/response on it, the read loop is about to own
-        // the socket. A fork is handled when the first pushed block fails
-        // to connect and `consider_branch` runs on their side.
-        push_blocks_via_session(state, &sess, peer_h, addr);
+    } else if let Some(from) = missed_blocks_from(state, addr, peer_h, &peer_tip) {
+        // They are a few blocks behind on our chain: hand over what they
+        // missed. A block found while no session was open reaches them only
+        // this way. Until 2.0.2 the condition above was also true whenever the
+        // tips differed, so this never ran, the block stayed unknown, and
+        // everything mined on top of it arrived as an orphan (issue #141).
+        // A peer on another branch is compared at its first status message.
+        push_blocks_via_session(state, &sess, from, addr);
     }
 
     let mut reader = BufReader::new(stream);
@@ -2375,8 +2474,22 @@ fn open_outbound_session(
         let key = outbound_key(addr);
         g.sessions.remove(&key);
         g.session_height.remove(&key);
+        g.forget_claim_of(addr, now_unix());
     }
     result
+}
+
+/// First block to push to a peer that is on our chain and a little behind.
+///
+/// `None` for a peer on another branch, and for one so far behind that it is
+/// syncing: that peer asks for the pages it wants.
+fn missed_blocks_from(state: &SharedState, key: &str, peer_h: u64, peer_tip: &str) -> Option<u64> {
+    let mut g = state.lock().ok()?;
+    let ours = g.chain.tip_height()?.0;
+    let empty = peer_tip == g.chain.genesis_hash.to_hex();
+    let from = if empty { 0 } else { peer_h.checked_add(1)? };
+    let shared = g.note_peer_tip(key, peer_h, peer_tip);
+    (shared && from <= ours && ours - from < IBD_PAGE).then_some(from)
 }
 
 /// Height of the next block this chain will accept. 0 on an empty node.
@@ -2410,6 +2523,19 @@ fn next_ibd_claim(next_needed: u64, ibd_from: &mut u64) -> u64 {
 fn claim_ibd_from(inner: &mut NodeInner) -> u64 {
     let next = next_needed_height(inner);
     next_ibd_claim(next, &mut inner.ibd_from)
+}
+
+/// Next height to ask a peer at `peer_height` for.
+///
+/// Within a page of its tip there is nothing to share out between peers, and
+/// a claim further ahead only comes back empty. Asking for the very next block
+/// is also what shows a fork at once instead of several status rounds later.
+fn claim_from_peer_at(inner: &mut NodeInner, peer_height: u64) -> u64 {
+    let next = next_needed_height(inner);
+    if peer_height.saturating_sub(next) < IBD_PAGE {
+        return next;
+    }
+    claim_ibd_from(inner)
 }
 
 /// A wire-size-limited response may contain far fewer than IBD_PAGE blocks.
@@ -2455,7 +2581,17 @@ fn precheck_ibd_page(state: &SharedState, blocks: Vec<Block>) -> IbdBatch {
         let next = next_needed_height(&g);
         let last = blocks.last().map(|b| b.header.height.0)?;
         // A page entirely behind our tip is a duplicate. Do not hash it.
-        (last >= next).then(|| g.chain.pow_params())
+        if last < next {
+            return None;
+        }
+        // Neither is a page that reaches our tip and does not connect to it:
+        // it is refused on linkage, so it must not buy 128 hashes first
+        // (audit NF-H-02). A page further ahead waits for the gap to fill.
+        let connects = blocks
+            .iter()
+            .find(|b| b.header.height.0 == next)
+            .is_none_or(|b| b.header.prev_hash == g.chain.tip_hash());
+        connects.then(|| g.chain.pow_params())
     });
     let verdicts = match wanted {
         Some(params) => {
@@ -2528,7 +2664,6 @@ const REORG_FETCH_COOLDOWN_SECS: u64 = 15;
 /// alone. A node still on the old rules after a network upgrade would
 /// otherwise be downloaded and refused again every 15 seconds.
 const INVALID_BRANCH_BACKOFF_SECS: u64 = 600;
-const INVALID_BRANCH_MAX_PEERS: usize = 4_096;
 
 /// Keys of `map` whose timestamp is younger than `ttl`, sorted.
 fn fresh_entries(map: &HashMap<String, u64>, now: u64, ttl: u64) -> Vec<String> {
@@ -2758,61 +2893,6 @@ fn claim_reorg_fetch_slot(last_by_peer: &mut HashMap<String, u64>, addr: &str, n
     true
 }
 
-/// Pull a peer's chain on a fresh socket and weigh it. Used when live
-/// `GetBlocks` cannot extend our tip — we are on a fork, not merely late.
-fn kick_reorg_fetch(
-    state: &SharedState,
-    sess: &SessionHandle,
-    shutdown: &Arc<Shutdown>,
-    workers: &Arc<Workers>,
-) {
-    if shutdown.is_requested() {
-        return;
-    }
-    if !sess.outbound {
-        return;
-    }
-    let addr = sess
-        .key
-        .strip_prefix("out:")
-        .unwrap_or(&sess.key)
-        .to_string();
-    if addr.starts_with("in:") {
-        return;
-    }
-    let now = now_unix();
-    {
-        let Ok(mut g) = state.lock() else { return };
-        g.invalid_branch_until.retain(|_, until| *until > now);
-        if g.invalid_branch_until.contains_key(&addr) {
-            return;
-        }
-        if !claim_reorg_fetch_slot(&mut g.last_reorg_fetch, &addr, now) {
-            return;
-        }
-    }
-    if shutdown.is_requested() {
-        return;
-    }
-
-    tracing::info!("peer {addr} is ahead on a fork — fetching their chain");
-    let st = Arc::clone(state);
-    let stop = Arc::clone(shutdown);
-    let workers = Arc::clone(workers);
-
-    workers.spawn(move || {
-        if stop.is_requested() {
-            return;
-        }
-
-        if let Err(e) = sync_from_peer(&st, &addr, &stop) {
-            if !stop.is_requested() {
-                tracing::debug!("reorg fetch {addr}: {e}");
-            }
-        }
-    });
-}
-
 fn spawn_status_ticker(state: SharedState, shutdown: Arc<Shutdown>, workers: Arc<Workers>) {
     workers.spawn(move || {
         if shutdown.wait_timeout(Duration::from_millis(400)) {
@@ -3016,22 +3096,41 @@ mod peer_height_wire_tests {
     }
 }
 
+/// Sessions a node holds before it hangs up on caught-up inbound peers.
+///
+/// Hanging up is there to keep seats free, but a miner behind a router has no
+/// other way to be heard: a block it finds between two sessions reaches nobody
+/// at that moment. While there are seats to spare it keeps the one it has.
+/// (Up to 2.0.2 every caught-up peer was sent away after 30 seconds, on an
+/// empty node too.)
+const INTRO_KEEP_SESSIONS: usize = MAX_PEERS * 3 / 4;
+
 fn finish_introduction(
     state: &SharedState,
     sess: &SessionHandle,
     peer_height: u64,
     started: std::time::Instant,
+    last_served: Option<std::time::Instant>,
     label: &str,
 ) -> bool {
-    let our = state
-        .lock()
-        .ok()
-        .and_then(|g| g.chain.tip_height().map(|h| h.0))
-        .unwrap_or(0);
-    if peer_height.saturating_add(IBD_BEHIND) < our {
+    if started.elapsed() < Duration::from_secs(INTRO_GRACE_SECS) {
         return false;
     }
-    if started.elapsed() < Duration::from_secs(INTRO_GRACE_SECS) {
+    let (our, seats_taken) = state
+        .lock()
+        .map(|g| {
+            (
+                g.chain.tip_height().map(|h| h.0).unwrap_or(0),
+                g.sessions.len(),
+            )
+        })
+        .unwrap_or((0, 0));
+    if seats_taken < INTRO_KEEP_SESSIONS || peer_height.saturating_add(IBD_BEHIND) < our {
+        return false;
+    }
+    // In the middle of reading blocks from us — a branch comparison, perhaps.
+    // Cutting that off would make it start over.
+    if last_served.is_some_and(|at| at.elapsed() < Duration::from_secs(INTRO_GRACE_SECS)) {
         return false;
     }
     if let Ok(g) = state.lock() {
@@ -3380,8 +3479,8 @@ fn handle_peer(
             // Always key inbound sockets by the observed connection, never
             // by the advertised listen address. See `outbound_key`.
             let session_key = inbound_key(&peer_label);
-            note_peer_height(&state, peer_height);
             if let Ok(mut g) = state.lock() {
+                g.note_peer_claim(&fork::peer_key(&session_key), peer_height, now_unix());
                 g.session_height.insert(session_key.clone(), peer_height);
             }
 
@@ -3496,6 +3595,7 @@ fn handle_peer(
     if let Ok(mut g) = state.lock() {
         g.sessions.remove(&session_key);
         g.session_height.remove(&session_key);
+        g.forget_claim_of(&fork::peer_key(&session_key), now_unix());
         if let Some(addr) = g.inbound_peer_addrs.remove(&session_key) {
             // Connected until now: count it for another TTL from here.
             if g.peer_agents.contains_key(&addr) {
@@ -3901,16 +4001,33 @@ fn peer_io_loop(
     let mut tx_budget = TxBudget::new();
     let mut branch_pow_budget = PowBudget::new();
     let mut bad_blocks = 0u32;
+    let peer_key = fork::peer_key(&sess.key);
+    // Tip the peer last reported, with its height.
+    let mut last_peer_tip: Option<(u64, String)> = None;
+    // Messages that came in while a chain comparison was reading the session.
+    let mut deferred: VecDeque<PeerMsg> = VecDeque::new();
+    let mut last_served = None;
     loop {
         if shutdown.is_requested() {
             return Ok(());
         }
         if !sess.outbound
-            && finish_introduction(state, sess, last_peer_height, introduced_at, peer_label)
+            && finish_introduction(
+                state,
+                sess,
+                last_peer_height,
+                introduced_at,
+                last_served,
+                peer_label,
+            )
         {
             return Ok(());
         }
-        let msg = match read_msg(reader) {
+        let next_msg = match deferred.pop_front() {
+            Some(m) => Ok(m),
+            None => read_msg(reader),
+        };
+        let msg = match next_msg {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 if shutdown.is_requested() {
@@ -3985,6 +4102,9 @@ fn peer_io_loop(
                 // paginate short byte-limited pages until the requested count
                 // or actual chain end is reached.
                 let blocks = nightfall_p2p::fit_blocks_response_mode(blocks, sess.compact)?;
+                if !blocks.is_empty() {
+                    last_served = Some(Instant::now());
+                }
                 sess.send(&PeerMsg::Blocks { blocks })?;
             }
 
@@ -4001,18 +4121,25 @@ fn peer_io_loop(
 
             PeerMsg::Status { height, tip, .. } => {
                 last_peer_height = height;
-                note_peer_height(state, height);
-                let (want, our_tip) = {
+                let (want, forked) = {
                     let mut g = state.lock().unwrap();
+                    let now = now_unix();
+                    g.note_peer_claim(&peer_key, height, now);
+                    let shared = g.note_peer_tip(&peer_key, height, &tip);
                     g.session_height.insert(sess.key.clone(), height);
-                    let next = next_needed_height(&g);
-                    let our_tip = g.chain.tip_hash().to_hex();
-                    let want = if peer_covers_height(height, next) {
-                        Some(claim_ibd_from(&mut g))
+                    let ahead = peer_covers_height(height, next_needed_height(&g));
+                    // Nothing from a chain that split off out of reach can
+                    // connect. Do not ask for pages that can only be refused;
+                    // compare now and then instead.
+                    let apart = g.forks.out_of_reach(&peer_key);
+                    // A branch we compared and found lighter is not asked for
+                    // again until it can have changed the answer.
+                    let want = if ahead && !apart && !g.forks.discounted(&peer_key, height, now) {
+                        Some(claim_from_peer_at(&mut g, height))
                     } else {
                         None
                     };
-                    (want, our_tip)
+                    (want, !shared && (apart || !ahead))
                 };
                 if let Some(from_height) = want {
                     // Distinct pages per peer. Starting at `tip − 1` used
@@ -4023,13 +4150,42 @@ fn peer_io_loop(
                         from_height,
                         limit: MAX_BLOCKS_PER_REQUEST,
                     })?;
-                } else if tip != our_tip && sess.outbound {
-                    kick_reorg_fetch(state, sess, shutdown, workers);
+                } else if forked {
+                    // Not higher than us and not on our chain. Height is not
+                    // work, so the branches have to be compared — whoever
+                    // opened the connection. Until 2.0.2 a peer that had
+                    // dialled us was never compared.
+                    fork::check_fork(
+                        state,
+                        sess,
+                        reader,
+                        &mut deferred,
+                        height,
+                        &tip,
+                        shutdown,
+                        workers,
+                    );
                 }
+                last_peer_tip = Some((height, tip));
             }
 
             PeerMsg::Block { block } => {
                 let height = block.header.height.0;
+                {
+                    let mut g = state.lock().unwrap();
+                    let hash = block.hash();
+                    if g.chain.hash_at(height) == Some(hash) {
+                        // We have it. Every neighbour relays every block, so
+                        // this is the common case: it must not cost a hash, or
+                        // eat into what this peer may have us hash for a real
+                        // branch. It does prove that the peer has the block.
+                        g.note_peer_tip(&peer_key, height, &hash.to_hex());
+                        continue;
+                    }
+                    if g.tip_frozen.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                }
                 // Proof of work is a 32 MiB memory-hard hash. It is computed
                 // here, without the node lock; until 1.1.9 it ran under the
                 // lock, so a stream of blocks with the right height and parent
@@ -4059,6 +4215,7 @@ fn peer_io_loop(
                             g.mempool.remove_included(&block);
                             g.mempool.expire(now_unix());
                             g.bump_tip();
+                            g.credit_peer(&peer_key, now_unix());
                             let _ = g.persist();
                             g.branch.clear();
                             true
@@ -4161,11 +4318,15 @@ fn peer_io_loop(
 
             PeerMsg::InvBlock { height, .. } => {
                 last_peer_height = last_peer_height.max(height);
-                note_peer_height(state, height);
                 let want = {
                     let mut g = state.lock().unwrap();
-                    if peer_covers_height(height, next_needed_height(&g)) {
-                        Some(claim_ibd_from(&mut g))
+                    let now = now_unix();
+                    g.note_peer_claim(&peer_key, height, now);
+                    if peer_covers_height(height, next_needed_height(&g))
+                        && !g.forks.out_of_reach(&peer_key)
+                        && !g.forks.discounted(&peer_key, height, now)
+                    {
+                        Some(claim_from_peer_at(&mut g, height))
                     } else {
                         None
                     }
@@ -4186,10 +4347,14 @@ fn peer_io_loop(
                 let page = precheck_ibd_page(state, blocks);
                 let outcome = {
                     let mut g = state.lock().unwrap();
-                    let outcome = apply_ibd_page(&mut g, page, now_unix());
+                    let outcome = if g.tip_frozen.load(Ordering::SeqCst) {
+                        IbdPage::Duplicate
+                    } else {
+                        apply_ibd_page(&mut g, page, now_unix())
+                    };
                     if let IbdPage::Applied(n) = outcome {
-                        g.stalled_on_fork.store(false, Ordering::SeqCst);
                         g.bump_tip();
+                        g.credit_peer(&peer_key, now_unix());
                         let _ = g.persist();
                         tracing::info!("extended +{n} from {peer_label}");
                     }
@@ -4225,45 +4390,37 @@ fn peer_io_loop(
                         limit: MAX_BLOCKS_PER_REQUEST,
                     })?;
                 } else if reject {
-                    if let Ok(g) = state.lock() {
-                        g.stalled_on_fork.store(true, Ordering::SeqCst);
+                    let known_loser = {
+                        let mut g = state.lock().unwrap();
+                        let now = now_unix();
+                        let known = g.forks.discounted(&peer_key, last_peer_height, now);
+                        if !known {
+                            g.hold_for_fork(&peer_key, now);
+                        }
+                        known
+                    };
+                    if known_loser {
+                        continue;
                     }
-                    kick_reorg_fetch(state, sess, shutdown, workers);
+                    match &last_peer_tip {
+                        Some((height, tip)) if *height >= last_peer_height => fork::check_fork(
+                            state,
+                            sess,
+                            reader,
+                            &mut deferred,
+                            *height,
+                            tip,
+                            shutdown,
+                            workers,
+                        ),
+                        // A comparison needs the tip these blocks lead to,
+                        // not the one the peer had before them.
+                        _ => sess.send(&PeerMsg::GetStatus)?,
+                    }
                 }
             }
 
             _ => {}
-        }
-    }
-}
-
-/// Remember the best tip height a peer has claimed.
-///
-/// Only ever raised by a peer that is genuinely ahead, and stamped with the
-/// time so it can expire. A peer could lie about being ahead — the cost of
-/// believing one is that mining pauses, not that anything invalid is accepted,
-/// and a node that pauses is strictly safer than one that forks.
-fn note_peer_height(state: &SharedState, height: u64) {
-    if let Ok(mut g) = state.lock() {
-        let now = now_unix();
-        // Expire a stale claim, so a peer that disappeared cannot stall mining
-        // forever on a height nobody can serve any more.
-        if now.saturating_sub(g.best_peer_seen) > PEER_HEIGHT_TTL_SECS {
-            g.best_peer_height = 0;
-        }
-        let ours = g.chain.tip_height().map(|h| h.0).unwrap_or(0);
-        let was_behind = g.best_peer_height > ours;
-        if height > g.best_peer_height {
-            g.best_peer_height = height;
-        }
-        if height >= g.best_peer_height {
-            g.best_peer_seen = now;
-        }
-        // The catch-up clock starts when we first *learn* we are behind, not
-        // when the process started. A slow first handshake would otherwise
-        // burn the whole window before anyone had spoken.
-        if g.best_peer_height > ours && !was_behind {
-            g.behind_since = now;
         }
     }
 }
@@ -4383,30 +4540,13 @@ fn consider_branch(state: &SharedState, block: Block, peer_label: &str) {
     let mut g = g;
     match verdict {
         Ok(Some(reorg)) => {
-            if g.chain.splice_suffix(reorg) {
-                g.stalled_on_fork.store(false, Ordering::SeqCst);
-                g.fork_rewind.store(0, Ordering::SeqCst);
-                // A reorg replaces the tip, and until 0.8.4 the
-                // mempool was never told. Anything the new branch had already
-                // mined stayed behind and then poisoned every block template
-                // — which is how one node stopped mining for hours while its
-                // log repeated "duplicate output commitment" once a second.
-                let dropped = g
-                    .mempool
-                    .unacceptable_ids(|tx| mempool_entry_still_ok(&g.chain, tx));
-                if !dropped.is_empty() {
-                    let n = g.mempool.drop_ids(&dropped);
-                    tracing::info!("reorg: dropped {n} mempool tx(s) the new branch invalidates");
-                }
+            if g.adopt_branch(reorg) {
                 let after = g.chain.block_count();
                 tracing::info!(
                     "reorged onto a heavier branch from {peer_label}: {before} -> {after} blocks, \
                      work {}",
                     g.chain.total_work
                 );
-                g.branch.clear();
-                g.bump_tip();
-                let _ = g.persist();
             } else {
                 tracing::debug!("branch from {peer_label} lost the race — our chain moved on");
             }
@@ -4518,60 +4658,6 @@ where
     }
 }
 
-/// Highest height at which we and this peer hold the same block.
-///
-/// The search is bounded by the number of OUR blocks a reorg may abandon.
-/// This matters for an ahead peer: it may be hundreds of blocks ahead while
-/// differing from us only one block back.
-fn common_ancestor(
-    state: &SharedState,
-    stream: &mut TcpStream,
-    peer_h: u64,
-    peer_tip: &str,
-) -> Option<u64> {
-    let (our_h, peer_tip_is_ours) = {
-        let g = state.lock().ok()?;
-        let our_h = g.chain.tip_height().map(|h| h.0)?;
-        let peer_tip_is_ours = g
-            .chain
-            .hash_at(peer_h)
-            .map(|hash| hash.to_hex() == peer_tip)
-            .unwrap_or(false);
-        (our_h, peer_tip_is_ours)
-    };
-
-    // Same-chain lag is not a reorg and is therefore not bounded by
-    // MAX_REORG_DEPTH. This check must happen before the reorg window.
-    if peer_tip_is_ours {
-        return Some(peer_h);
-    }
-
-    let (start, max_back) = ancestor_search_window(our_h, peer_h)?;
-
-    highest_common_within(start, max_back, |height| {
-        let ours = {
-            let g = state.lock().ok()?;
-            g.chain.hash_at(height)?.to_hex()
-        };
-
-        let theirs = if height == peer_h {
-            peer_tip.to_owned()
-        } else {
-            let batch = nightfall_p2p::request_blocks(stream, height, 1).ok()?;
-            let block = batch.first()?;
-
-            // Do not let a malformed peer answer a probe with another height.
-            if block.header.height.0 != height {
-                return None;
-            }
-
-            block.hash().to_hex()
-        };
-
-        Some(ours == theirs)
-    })
-}
-
 #[cfg(test)]
 mod common_ancestor_search_tests {
     use super::{ancestor_search_window, highest_common_within};
@@ -4648,8 +4734,8 @@ const PUSH_BATCH: usize = 256;
 /// nothing here bypasses validation: every block is checked against its own
 /// rules on arrival, and any that does not connect is simply rejected.
 fn push_blocks_to(state: &SharedState, stream: &mut TcpStream, from_height: u64, addr: &str) {
-    // `from_height` is the last height we and the peer agree on, so the first
-    // block sent is the one immediately after it — the block they can attach.
+    // `from_height` is the first block the peer does not have: the one it can
+    // attach to a block of its own.
     let mut from = from_height;
     let mut sent = 0usize;
 
@@ -4680,7 +4766,7 @@ fn push_blocks_to(state: &SharedState, stream: &mut TcpStream, from_height: u64,
     }
 
     if sent > 0 {
-        tracing::info!("pushed {sent} block(s) to {addr}, which was behind");
+        tracing::info!("pushed {sent} block(s) to {addr}");
     }
 }
 
@@ -4763,322 +4849,6 @@ mod shorter_peer_fork_tests {
     }
 }
 
-fn sync_from_peer(state: &SharedState, addr: &str, shutdown: &Arc<Shutdown>) -> anyhow::Result<()> {
-    if shutdown.is_requested() {
-        return Ok(());
-    }
-
-    let proxy = state.lock().ok().and_then(|g| g.proxy.clone());
-    let (mut stream, used_tor) = connect_peer_via(addr, 15_000, proxy.as_ref())?;
-    let _pending_socket = shutdown.track_socket(&stream)?;
-
-    if shutdown.is_requested() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        return Ok(());
-    }
-    // Connect is 15s. Pages of 128 blocks over Tor need the live-session
-    // budget or a mid-chain fetch dies and looks like "sync is stuck".
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
-    if shutdown.is_requested() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        return Ok(());
-    }
-
-    if let Ok(g) = state.lock() {
-        if shutdown.is_requested() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            return Ok(());
-        }
-        g.last_tor_ok.store(used_tor, Ordering::Relaxed);
-    }
-    let (network, genesis, our_h, tip, port, our_pruned, our_first) = {
-        let g = state.lock().unwrap();
-        (
-            g.network,
-            g.chain.genesis_hash,
-            g.chain.tip_height().map(|h| h.0).unwrap_or(0),
-            g.chain.tip_hash(),
-            g.listen_port,
-            g.chain.is_pruned(),
-            g.chain.first_height,
-        )
-    };
-
-    let intro = match handshake(
-        &mut stream,
-        network,
-        genesis,
-        our_h,
-        tip,
-        port,
-        our_pruned,
-        our_first,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            // Inbound already dropped genesis-mismatch peers. Outbound did
-            // not, so `peers.json` entries from an abandoned chain were
-            // redialled forever — reachable, listening, and useless.
-            if e.to_string().contains("genesis mismatch") {
-                if let Ok(mut st) = state.lock() {
-                    st.forget_incompatible(addr);
-                }
-            }
-            return Err(e.into());
-        }
-    };
-    let (peer_h, peer_tip) = (intro.height, intro.tip.clone());
-
-    if shutdown.is_requested() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        return Ok(());
-    }
-
-    {
-        let mut g = state.lock().unwrap();
-        if shutdown.is_requested() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            return Ok(());
-        }
-        g.mark_confirmed(addr.to_string());
-        // Who can still answer for the whole chain, recorded the moment they
-        // say so rather than discovered by an empty reply later.
-        if intro.is_archive() {
-            g.archive_peers.insert(addr.to_string());
-        } else {
-            g.archive_peers.remove(addr);
-        }
-    }
-    if shutdown.is_requested() {
-        return Ok(());
-    }
-
-    note_peer_height(state, peer_h);
-
-    if shutdown.is_requested() {
-        return Ok(());
-    }
-
-    // Learn about the rest of the network from this peer.
-    if write_msg(&mut stream, &PeerMsg::GetPeers).is_ok() {
-        let mut reader = std::io::BufReader::new(stream.try_clone()?);
-        if let Ok(PeerMsg::Peers { addrs }) = read_msg(&mut reader) {
-            let mut g = state.lock().unwrap();
-            for a in addrs.into_iter().take(MAX_PEERS_PER_MSG) {
-                if a.parse::<std::net::SocketAddr>().is_ok()
-                    && g.peer_addrs.len() < MAX_PEERS
-                    && !g.suppressed_peers.contains(&a)
-                {
-                    g.peer_addrs.insert(a);
-                }
-            }
-        }
-    }
-
-    if shutdown.is_requested() {
-        return Ok(());
-    }
-
-    // Nothing to do if we agree.
-    if peer_tip == tip.to_hex() {
-        return Ok(());
-    }
-
-    // A lower-height peer is not necessarily the losing branch.
-    // First distinguish ordinary lag from a divergent fork.
-    // Height alone is not fork choice. A shorter branch can carry more
-    // cumulative work after difficulty retargeting.
-    //
-    // If the peer's advertised tip is one of our blocks, it is genuinely behind
-    // and we keep the push path needed by peers behind NAT. Otherwise it is a
-    // competing branch: fall through to the normal pull/reorg path so consensus
-    // can compare cumulative work.
-    let shorter_fork_from = if peer_h < our_h {
-        let Some(ancestor) = common_ancestor(state, &mut stream, peer_h, &peer_tip) else {
-            tracing::debug!(
-                "peer {addr} has no discoverable common ancestor inside the reorg window"
-            );
-            return Ok(());
-        };
-
-        match shorter_peer_action(peer_h, ancestor) {
-            ShorterPeerAction::PushFrom(from) => {
-                // Same-chain lag: preserve the NAT-friendly push path.
-                push_blocks_to(state, &mut stream, from, addr);
-                return Ok(());
-            }
-            ShorterPeerAction::EvaluateFrom(from) => {
-                tracing::info!(
-                    "peer {addr} has shorter competing tip at height {peer_h}; \
-                     evaluating from common ancestor {ancestor}"
-                );
-                Some(from)
-            }
-        }
-    } else {
-        None
-    };
-
-    // Fetch forward from the next height we can attach, not from tip − 1.
-    // Starting at tip − 1 includes a block we already hold; apply_block
-    // then returns BadHeight, applied stays 0, and every catch-up is
-    // misread as a fork — which is how a node that was merely late ended
-    // up in the reorg path after the lid opened.
-    //
-    // `our_h + 1` is wrong on an empty node: tip_height is then 0 by
-    // default, and we would skip genesis.
-    let mut from = match shorter_fork_from {
-        Some(from) => from,
-        None => {
-            let g = state.lock().unwrap();
-            next_needed_height(&g)
-        }
-    };
-    let mut total_applied = 0usize;
-
-    for _ in 0..64 {
-        if shutdown.is_requested() {
-            return Ok(());
-        }
-
-        let batch = nightfall_p2p::request_blocks(&mut stream, from, MAX_BLOCKS_PER_REQUEST)?;
-
-        if shutdown.is_requested() {
-            return Ok(());
-        }
-
-        if batch.is_empty() {
-            break;
-        }
-        // Block heights came from the peer. `u64::MAX` has no successor;
-        // stop this sync round instead of overflowing height arithmetic.
-        let next_from = batch.last().and_then(|b| b.header.height.0.checked_add(1));
-
-        let mut g = state.lock().unwrap();
-        let applied = g.chain.try_ingest_blocks(batch, now_unix()).unwrap_or(0);
-        if applied > 0 {
-            total_applied += applied;
-            g.bump_tip();
-            let _ = g.persist();
-            let Some(next_from) = next_from else {
-                break;
-            };
-            from = next_from;
-            continue;
-        }
-        drop(g);
-
-        // Nothing connected. Either we already have those heights (a competing
-        // block at our tip) or we are on a lighter fork. Find where we last
-        // agreed and pull only the suffix — not the peer's chain from genesis,
-        // which used to hit `our_len + MAX_REORG_DEPTH` and refuse a laptop
-        // that had slept for a few hours.
-        if peer_tip == {
-            let g = state.lock().unwrap();
-            g.chain.tip_hash().to_hex()
-        } {
-            break;
-        }
-
-        let Some(ancestor) = common_ancestor(state, &mut stream, peer_h, &peer_tip) else {
-            tracing::debug!("peer {addr}: no common ancestor inside MAX_REORG_DEPTH");
-            break;
-        };
-        let (trial, guard) = {
-            let g = state.lock().unwrap();
-            let our_tip = g.chain.tip_height().map(|h| h.0).unwrap_or(0);
-            if ancestor > our_tip {
-                tracing::warn!("peer {addr} diverges below a height we can rewind — not adopting");
-                g.stalled_on_fork.store(true, Ordering::SeqCst);
-                break;
-            }
-            let rewind = (our_tip - ancestor) as usize;
-            g.fork_rewind.store(rewind as u64, Ordering::SeqCst);
-            if rewind > nightfall_consensus::MAX_REORG_DEPTH {
-                tracing::warn!(
-                    "peer {addr} diverges {rewind} blocks back — past MAX_REORG_DEPTH, not adopting"
-                );
-                g.stalled_on_fork.store(true, Ordering::SeqCst);
-                break;
-            }
-            if g.chain.is_pruned() && ancestor < g.chain.first_height {
-                tracing::warn!(
-                    "peer {addr} diverges below the prune horizon at height {} — not adopting",
-                    g.chain.first_height
-                );
-                g.stalled_on_fork.store(true, Ordering::SeqCst);
-                break;
-            }
-            let trial = match g.chain.prepare_suffix_trial(ancestor) {
-                Ok(trial) => trial,
-                Err(error) => {
-                    tracing::warn!("peer {addr} reorg not prepared: {error}");
-                    g.stalled_on_fork.store(true, Ordering::SeqCst);
-                    break;
-                }
-            };
-            (trial, Arc::clone(&g.reorg_in_flight))
-        };
-
-        let Some(_flight) = ReorgFlight::begin(&guard) else {
-            tracing::debug!("peer {addr} diverges, but a reorg is already being verified");
-            break;
-        };
-
-        let suffix = fetch_blocks_from(&mut stream, ancestor.saturating_add(1), peer_h)?;
-        if suffix.is_empty() {
-            break;
-        }
-
-        // Only the suffix is verified. The prefix stays in the live chain.
-        let verdict = Chain::finish_suffix(trial, suffix, now_unix());
-
-        let mut g = state.lock().unwrap();
-        match verdict {
-            Ok(Some(reorg)) => {
-                if g.chain.splice_suffix(reorg) {
-                    g.stalled_on_fork.store(false, Ordering::SeqCst);
-                    g.fork_rewind.store(0, Ordering::SeqCst);
-                    // Same reconciliation as the other reorg path above.
-                    let dropped = g
-                        .mempool
-                        .unacceptable_ids(|tx| mempool_entry_still_ok(&g.chain, tx));
-                    if !dropped.is_empty() {
-                        let n = g.mempool.drop_ids(&dropped);
-                        tracing::info!(
-                            "reorg: dropped {n} mempool tx(s) the new branch invalidates"
-                        );
-                    }
-                    g.bump_tip();
-                    let _ = g.persist();
-                    tracing::info!(
-                        "reorged to heavier chain from {addr} — now {} blocks, work {}",
-                        g.chain.block_count(),
-                        g.chain.total_work
-                    );
-                } else {
-                    tracing::debug!("peer {addr} chain lost the race — ours moved on meanwhile");
-                }
-            }
-            Ok(None) => tracing::debug!("peer {addr} chain is not heavier"),
-            Err(e) => {
-                tracing::warn!("peer {addr} offered an invalid chain: {e}");
-                if g.invalid_branch_until.len() < INVALID_BRANCH_MAX_PEERS {
-                    g.invalid_branch_until
-                        .insert(addr.to_string(), now_unix() + INVALID_BRANCH_BACKOFF_SECS);
-                }
-            }
-        }
-        break;
-    }
-
-    if total_applied > 0 {
-        tracing::info!("synced +{total_applied} blocks from {addr}");
-    }
-    Ok(())
-}
-
 /// Hard ceiling on a single reorg pull. A peer advertising `u64::MAX` must
 /// not make us allocate forever. ~100k blocks is more than two weeks at the
 /// 15-second target — long enough for a closed laptop, short enough that a
@@ -5116,39 +4886,6 @@ pub fn next_fetch_height(height: u64) -> Option<u64> {
 /// empty response handled by the caller) ends the download.
 fn continue_fetch_after_page(received: usize, next_height: u64, peer_height: u64) -> bool {
     received > 0 && next_height <= peer_height
-}
-
-fn fetch_blocks_from(
-    stream: &mut TcpStream,
-    from_height: u64,
-    peer_height: u64,
-) -> anyhow::Result<Vec<nightfall_consensus::Block>> {
-    let cap = reorg_fetch_cap(peer_height, from_height);
-    let mut all = Vec::with_capacity(cap.min(4096));
-    let mut from = from_height;
-
-    while all.len() < cap {
-        let batch = nightfall_p2p::request_blocks(stream, from, MAX_BLOCKS_PER_REQUEST)?;
-        if batch.is_empty() {
-            break;
-        }
-        let n = batch.len();
-        let next_from = batch
-            .last()
-            .and_then(|b| next_fetch_height(b.header.height.0));
-        all.extend(batch);
-        let Some(next_from) = next_from else {
-            break;
-        };
-        from = next_from;
-        if !continue_fetch_after_page(n, from, peer_height) {
-            break;
-        }
-    }
-    if all.len() > cap {
-        all.truncate(cap);
-    }
-    Ok(all)
 }
 
 /// How long a node will hold mining back while it believes it is behind.
@@ -5195,8 +4932,11 @@ fn catchup_behind(inner: &NodeInner) -> Option<u64> {
     // A competing tip must not be extended. This is not the catch-up
     // timeout: waiting that out and mining again is how a one-block fork
     // became a stranded chain.
-    if inner.stalled_on_fork.load(Ordering::SeqCst) || inner.reorg_in_flight.load(Ordering::SeqCst)
-    {
+    //
+    // A question nobody answers is different: it holds mining for the same ten
+    // minutes as any other claim, and no longer.
+    let now = now_unix();
+    if inner.fork_holds_mining(now) {
         return Some(1);
     }
     // Devnet is deliberately usable as a local network of one. Never bypass
@@ -5204,7 +4944,7 @@ fn catchup_behind(inner: &NodeInner) -> Option<u64> {
     if inner.network == NetworkId::Devnet && inner.sessions.is_empty() {
         return None;
     }
-    mining_should_wait(
+    let wait = mining_should_wait(
         inner.chain.block_count(),
         inner.chain.tip_height().map(|h| h.0).unwrap_or(0),
         inner.best_peer_height,
@@ -5216,8 +4956,12 @@ fn catchup_behind(inner: &NodeInner) -> Option<u64> {
             .last()
             .map(|b| b.header.timestamp_unix)
             .unwrap_or(0),
-        now_unix(),
-    )
+        now,
+    );
+    if wait.is_none() && inner.solo_run_exhausted(now) {
+        return Some(1);
+    }
+    wait
 }
 
 /// Whether mining must wait, and by how many blocks if a peer is actually
@@ -5290,8 +5034,7 @@ fn apply_clock_jump(inner: &mut NodeInner) {
     }
     tracing::info!("wall clock jumped — holding mining until a peer confirms the tip");
     inner.tip_epoch.fetch_add(1, Ordering::SeqCst);
-    inner.best_peer_height = 0;
-    inner.best_peer_seen = 0;
+    inner.forget_peer_claims();
     inner.behind_since = now_unix();
     inner.last_wall_tick.store(now_unix(), Ordering::Relaxed);
 }
@@ -5468,11 +5211,25 @@ fn mining_loop(state: SharedState, shutdown: Arc<Shutdown>) {
         // to start). After MAX_CATCHUP_WAIT_SECS an isolated node mines too.
         if let Some(behind) = blocks_behind(&state) {
             tracing::debug!("holding off mining — {behind} block(s) behind a peer");
-            state
-                .lock()
-                .unwrap()
-                .mining_idle_reason
-                .store(1, Ordering::Relaxed);
+            {
+                let g = state.lock().unwrap();
+                let reason = if g.dead_branch.is_some() {
+                    IDLE_DEAD_BRANCH
+                } else if !g.fork_holds_mining(now_unix()) && g.solo_run_exhausted(now_unix()) {
+                    IDLE_SOLO_RUN
+                } else {
+                    1
+                };
+                if g.mining_idle_reason.swap(reason, Ordering::Relaxed) != reason
+                    && reason == IDLE_SOLO_RUN
+                {
+                    tracing::warn!(
+                        "mining paused: no peer has the last {} blocks of this node. It resumes \
+                         when a peer does, or when the node has switched to the network's chain.",
+                        g.unconfirmed_blocks()
+                    );
+                }
+            }
             if shutdown.wait_timeout(Duration::from_secs(1)) {
                 break;
             }
@@ -5653,7 +5410,7 @@ fn mining_loop(state: SharedState, shutdown: Arc<Shutdown>) {
             Ok(()) => {
                 g.mempool.remove_included(&block);
                 g.mempool.expire(now_unix());
-                g.bump_tip();
+                g.bump_own_tip();
                 found_counter.fetch_add(1, Ordering::Relaxed);
                 let _ = g.persist();
                 tracing::info!(

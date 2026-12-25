@@ -506,6 +506,11 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
                 "reorg_in_flight": g.reorg_in_flight.load(Ordering::SeqCst),
                 "best_peer_height": g.best_peer_height,
                 "fork_rewind": g.fork_rewind.load(Ordering::Relaxed),
+                // Our chain is proven to be a branch the network left and
+                // this node cannot leave by itself. Only a resync helps.
+                "dead_branch": g.on_dead_branch(),
+                // Blocks at our tip that no peer was seen to have.
+                "unconfirmed_blocks": if loading { 0 } else { g.unconfirmed_blocks() },
                 "hashrate": if g.mining_enabled.load(Ordering::SeqCst) {
                     g.hashrate_hps.load(Ordering::Relaxed)
                 } else {
@@ -518,6 +523,8 @@ pub(crate) fn dispatch(req: &RpcReq, state: &SharedState) -> RpcRes {
                 "mining_idle": match g.mining_idle_reason.load(Ordering::Relaxed) {
                     1 => "waiting for network synchronization",
                     2 => "no template",
+                    crate::runtime::IDLE_DEAD_BRANCH => "dead branch, resync needed",
+                    crate::runtime::IDLE_SOLO_RUN => "no peer has the last blocks mined here",
                     _ => "",
                 },
                 "pruned": chain.is_pruned(),
