@@ -1015,6 +1015,54 @@ fn the_dead_branch_notice_fits_and_asks_before_resyncing() {
     assert!(app.node.is_none());
 }
 
+/// The warning for a miner nobody hears fits every supported width.
+#[test]
+fn the_solo_run_notice_fits() {
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx);
+    for width in [620.0, 884.0, 1180.0] {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(width, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let right = ui.max_rect().right();
+                crate::views::solo_run_notice(ui, 399);
+                assert!(
+                    ui.min_rect().right() <= right + 1.0,
+                    "solo-run notice overflows at {width}px"
+                );
+            });
+        });
+    }
+}
+
+/// "Same chain as the seed?" compares blocks, not tips: one block of lag is
+/// not a fork.
+#[test]
+fn the_seed_check_tells_lag_from_a_fork() {
+    use crate::app::{match_public_tip, ChainMatch};
+    let same = |ahead| ChainMatch::Same { ahead };
+    assert_eq!(match_public_tip(100, "AA", 100, Some("aa")), same(0));
+    assert_eq!(match_public_tip(101, "aa", 100, Some("aa")), same(1));
+    assert_eq!(
+        match_public_tip(100, "cc", 103, None),
+        ChainMatch::Behind { by: 3 }
+    );
+    assert_eq!(
+        match_public_tip(101, "bb", 100, Some("aa")),
+        ChainMatch::Different
+    );
+    assert_eq!(
+        match_public_tip(100, "bb", 100, Some("aa")),
+        ChainMatch::Different
+    );
+}
+
 /// Every state of the fast-start panel fits every supported width, and
 /// drawing it never starts or changes a fast start by itself.
 #[test]

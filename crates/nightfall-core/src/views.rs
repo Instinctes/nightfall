@@ -65,9 +65,35 @@ fn select_workspace(ctx: &egui::Context, key: &'static str, selected: usize) {
 /// dashboard until the chain matched, which on a dead branch is never, and
 /// said only "Checking the current chain". Shared by both places so the two
 /// cannot drift apart again.
+/// Blocks mined here that no other node has, before the dashboard says so.
+/// At the 15-second target this is about five minutes.
+const SOLO_WARN_BLOCKS: u64 = 20;
+
+/// This node mines, and nobody else has its blocks. Not proof of a fork, but
+/// how every fork starts, and the user can do something about it.
+pub(crate) fn solo_run_notice(ui: &mut egui::Ui, unconfirmed: u64) {
+    status_banner(
+        ui,
+        WARN,
+        "Your last blocks have not reached the network",
+        &format!(
+            "No other node has shown it has the last {} blocks mined here. If the network \
+             continued without them, their rewards are lost. Check your internet connection and \
+             the peers under Network. Mining pauses by itself at {} blocks, so that this node \
+             can still rejoin.",
+            format_int(unconfirmed),
+            nightfall_node::runtime::SOLO_RUN_LIMIT
+        ),
+        true,
+        |_| {},
+    );
+}
+
 pub(crate) fn dead_branch_notice(app: &mut App, ui: &mut egui::Ui, gap: Option<u64>) {
     let body = match gap {
-        Some(gap) => format!(
+        // A pruned node can be unable to rewind a shorter fork too; the limit
+        // is not the reason then.
+        Some(gap) if gap > nightfall_consensus::MAX_REORG_DEPTH as u64 => format!(
             "This copy of the chain left the network's chain {} blocks back — past the \
              {}-block limit a node may rewind by itself, so it will not catch up on its own. \
              Resync the chain file. Your seed, wallet and pending payments stay. Coins mined \
@@ -75,7 +101,7 @@ pub(crate) fn dead_branch_notice(app: &mut App, ui: &mut egui::Ui, gap: Option<u
             format_int(gap),
             nightfall_consensus::MAX_REORG_DEPTH
         ),
-        None => "The node keeps receiving a chain it cannot switch to, so it will not catch up \
+        _ => "The node keeps receiving a chain it cannot switch to, so it will not catch up \
                  on its own. Resync the chain file. Your seed, wallet and pending payments stay. \
                  Coins mined only on this copy of the chain are gone."
             .to_string(),
@@ -257,6 +283,16 @@ pub fn dashboard(app: &mut App, ui: &mut egui::Ui) {
     if let SyncHold::DeadBranch { gap } = sync_hold {
         dead_branch_notice(app, ui, Some(gap));
         ui.add_space(14.0);
+    } else {
+        let unconfirmed = app
+            .status
+            .as_ref()
+            .map(|s| s.unconfirmed_blocks)
+            .unwrap_or(0);
+        if app.is_mining() && app.network != NetworkId::Devnet && unconfirmed >= SOLO_WARN_BLOCKS {
+            solo_run_notice(ui, unconfirmed);
+            ui.add_space(14.0);
+        }
     }
 
     if !app.backup_acked {
@@ -3361,27 +3397,51 @@ pub fn network(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     if let Some(err) = &check.error {
                         ui.label(RichText::new(err).size(12.0).color(DANGER));
-                    } else if check.same {
-                        ui.label(
-                            RichText::new(format!(
-                                "Same tip as the public seed (height {}). Genesis {}.",
-                                format_int(check.public_height),
-                                short_hex(&check.genesis)
-                            ))
-                            .size(12.0)
-                            .color(SUCCESS),
-                        );
                     } else {
+                        use crate::app::ChainMatch;
+                        let (text, colour) = match check.verdict {
+                            ChainMatch::Same { ahead: 0 } => (
+                                format!(
+                                    "Same chain as the public seed, height {}.",
+                                    format_int(check.public_height)
+                                ),
+                                SUCCESS,
+                            ),
+                            ChainMatch::Same { ahead } => (
+                                format!(
+                                    "Same chain as the public seed. Yours is {} block(s) further; \
+                                     the seed's answer is a little older.",
+                                    format_int(ahead)
+                                ),
+                                SUCCESS,
+                            ),
+                            ChainMatch::Behind { by } => (
+                                format!(
+                                    "The public seed is {} block(s) ahead at height {}. That is \
+                                     normal for a moment. Check again once this node has caught up.",
+                                    format_int(by),
+                                    format_int(check.public_height)
+                                ),
+                                TEXT_DIM,
+                            ),
+                            ChainMatch::Different => (
+                                format!(
+                                    "Different block at height {}. Yours: tip {} at {}. Seed: {}. \
+                                     Two blocks found at once look like this for a minute; if it \
+                                     stays, the chains have split.",
+                                    format_int(check.public_height),
+                                    short_hex(&check.our_tip),
+                                    format_int(check.our_height),
+                                    short_hex(&check.public_tip)
+                                ),
+                                WARN,
+                            ),
+                        };
+                        ui.label(RichText::new(text).size(12.0).color(colour));
                         ui.label(
-                            RichText::new(format!(
-                                "Different tip. Yours {} @ {}. Seed {} @ {}.",
-                                short_hex(&check.our_tip),
-                                format_int(check.our_height),
-                                short_hex(&check.public_tip),
-                                format_int(check.public_height)
-                            ))
-                            .size(12.0)
-                            .color(WARN),
+                            RichText::new(format!("Genesis {}", short_hex(&check.genesis)))
+                                .size(11.0)
+                                .color(TEXT_DIM),
                         );
                     }
                 }
