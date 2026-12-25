@@ -1,6 +1,9 @@
 use super::*;
 use nightfall_crypto::WalletKeys;
 
+mod limits;
+mod strangers;
+
 const NOW: u64 = 1_800_000_000;
 const LIGHTER: ForkOutcome = ForkOutcome::Lighter {
     first: 90,

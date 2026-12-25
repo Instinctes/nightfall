@@ -367,6 +367,8 @@ pub struct NodeInner {
     peer_agent_seen: HashMap<String, u64>,
     /// Last advertised tip height per live session key (`in:…` / `out:…`).
     session_height: HashMap<String, u64>,
+    /// Which blocks the peer of a session can serve, from its handshake.
+    session_kept: HashMap<String, fork::KeptBlocks>,
     /// Listen addresses that answered a handshake we started, with when.
     /// Those are the only IPs we publish: we know they answer. An address
     /// not confirmed again within [`REACHABLE_TTL_SECS`] is no longer passed
@@ -424,6 +426,8 @@ pub struct NodeInner {
     tip_frozen: Arc<AtomicBool>,
     /// Highest of our blocks that a peer was seen to have.
     confirmed_height: u64,
+    /// The count of unconfirmed blocks as last written to disk.
+    saved_unconfirmed: u64,
     /// When a built-in seed last reported a current tip on our chain.
     seed_agreed_at: u64,
     /// Dial targets that turned out to be this node, and when to look again.
@@ -562,7 +566,9 @@ impl NodeInner {
                 Err(e) => tracing::warn!("prune failed: {e}"),
             }
         }
-        self.store.save(&self.chain)
+        self.store.save(&self.chain)?;
+        self.save_confirmed();
+        Ok(())
     }
 
     /// Write known peers out, so the next start is not back to zero.
@@ -594,6 +600,8 @@ impl NodeInner {
     /// Our tip moved to a block we mined. That says nothing about which chain
     /// the network is on, so an open fork question stays open.
     fn bump_own_tip(&mut self) {
+        // Whoever was one block ahead no longer is.
+        self.charge_waiting(now_unix());
         self.sweep_mempool_for_relay_floor();
         self.tip_epoch.fetch_add(1, Ordering::SeqCst);
         // Our chain moved, so whatever gap remains is being closed. Anything
@@ -1178,7 +1186,10 @@ impl NodeHandle {
         let tip_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
         let mining_threads = Arc::new(AtomicUsize::new(initial_mining_threads()));
 
-        let confirmed_height = chain.tip_height().map(|h| h.0).unwrap_or(0);
+        let confirmed_height = fork::load_confirmed(&cfg.datadir, &chain);
+        let saved_unconfirmed = chain
+            .tip_height()
+            .map_or(0, |h| h.0.saturating_sub(confirmed_height));
         let inner = NodeInner {
             chain,
             mempool: Mempool::default(),
@@ -1225,6 +1236,7 @@ impl NodeHandle {
             behind_since: now_unix(),
             peer_agents: HashMap::new(),
             session_height: HashMap::new(),
+            session_kept: HashMap::new(),
             reachable_listen: HashMap::new(),
             probed_listen: HashMap::new(),
             upnp_status: None,
@@ -1245,6 +1257,7 @@ impl NodeHandle {
             fork_hold_by: None,
             tip_frozen: Arc::new(AtomicBool::new(false)),
             confirmed_height,
+            saved_unconfirmed,
             seed_agreed_at: 0,
             self_addrs: HashMap::new(),
             last_wall_tick: AtomicU64::new(now_unix()),
@@ -1383,6 +1396,9 @@ impl NodeHandle {
                             g.preview_tip = tip.clone();
                             g.ibd_from = next_needed_height(&g);
                             g.bump_tip();
+                            // These blocks come from our own disk, not from a peer.
+                            g.confirmed_height = fork::load_confirmed(&datadir, &g.chain);
+                            g.saved_unconfirmed = g.unconfirmed_blocks();
                             let _ = g.persist();
                         }
                         if stop.is_requested() {
@@ -2438,6 +2454,8 @@ fn open_outbound_session(
         }
         let key = outbound_key(addr);
         g.session_height.insert(key.clone(), peer_h);
+        let kept = fork::KeptBlocks::announced(intro.first_height, peer_h);
+        g.session_kept.insert(key.clone(), kept);
         g.sessions.insert(key, write_clone, true, intro.compact)
     };
 
@@ -2474,6 +2492,7 @@ fn open_outbound_session(
         let key = outbound_key(addr);
         g.sessions.remove(&key);
         g.session_height.remove(&key);
+        g.session_kept.remove(&key);
         g.forget_claim_of(addr, now_unix());
     }
     result
@@ -2562,6 +2581,14 @@ enum IbdPage {
 struct IbdBatch {
     blocks: Vec<Block>,
     verdicts: Vec<Option<PowVerdict>>,
+    /// Some block claims less work than the network ever asks for.
+    too_easy: bool,
+}
+
+impl IbdBatch {
+    fn has_bad_work(&self) -> bool {
+        self.too_easy || self.verdicts.iter().flatten().any(|v| !v.is_valid())
+    }
 }
 
 /// Hash a page's proof of work on all cores, before taking the state lock.
@@ -2575,44 +2602,79 @@ struct IbdBatch {
 /// its own set of workers would only make them fight over the same cores and
 /// hold 32 MiB per worker per peer.
 fn precheck_ibd_page(state: &SharedState, blocks: Vec<Block>) -> IbdBatch {
-    static ONE_PAGE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-    let wanted = state.lock().ok().and_then(|g| {
-        let next = next_needed_height(&g);
-        let last = blocks.last().map(|b| b.header.height.0)?;
-        // A page entirely behind our tip is a duplicate. Do not hash it.
-        if last < next {
-            return None;
-        }
-        // Neither is a page that reaches our tip and does not connect to it:
-        // it is refused on linkage, so it must not buy 128 hashes first
-        // (audit NF-H-02). A page further ahead waits for the gap to fill.
-        let connects = blocks
-            .iter()
-            .find(|b| b.header.height.0 == next)
-            .is_none_or(|b| b.header.prev_hash == g.chain.tip_hash());
-        connects.then(|| g.chain.pow_params())
-    });
-    let verdicts = match wanted {
-        Some(params) => {
-            let _lane = ONE_PAGE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-            precheck_pow(&blocks, params, default_threads())
-        }
-        None => Vec::new(),
+    let unhashed = |blocks, too_easy| IbdBatch {
+        blocks,
+        verdicts: Vec::new(),
+        too_easy,
     };
-    IbdBatch { blocks, verdicts }
+    let (Some(start), Some(last)) = (
+        blocks.first().map(|b| b.header.height.0),
+        blocks.last().map(|b| b.header.height.0),
+    ) else {
+        return unhashed(blocks, false);
+    };
+    let (next, tip, params, floor) = {
+        let Ok(g) = state.lock() else {
+            return unhashed(blocks, false);
+        };
+        (
+            next_needed_height(&g),
+            g.chain.tip_hash(),
+            g.chain.pow_params(),
+            g.network.min_difficulty(),
+        )
+    };
+    // A page entirely behind our tip is a duplicate. Do not hash it.
+    if last < next {
+        return unhashed(blocks, false);
+    }
+    // We never ask for anything this far ahead. Neither hash nor keep it.
+    if start >= next.saturating_add(IBD_MAX_AHEAD) {
+        return unhashed(Vec::new(), false);
+    }
+    // Work at a difficulty below the network's floor is made in no time.
+    if blocks.iter().any(|b| b.header.difficulty < floor) {
+        return unhashed(Vec::new(), true);
+    }
+    // Neither is a page that reaches our tip and does not connect to it: it is
+    // refused on linkage, so it must not buy 128 hashes first (audit NF-H-02).
+    // A page further ahead waits for the gap to fill; it is hashed now, and
+    // the peer answers for it (see `has_bad_work`).
+    let connects = blocks
+        .iter()
+        .find(|b| b.header.height.0 == next)
+        .is_none_or(|b| b.header.prev_hash == tip);
+    if !connects {
+        return unhashed(blocks, false);
+    }
+    let verdicts = fork::hash_in_turn(&blocks, params);
+    IbdBatch {
+        blocks,
+        verdicts,
+        too_easy: false,
+    }
 }
 
 fn apply_ibd_page(inner: &mut NodeInner, page: IbdBatch, now: u64) -> IbdPage {
-    let IbdBatch { blocks, verdicts } = page;
+    let bad_work = page.has_bad_work();
+    let IbdBatch {
+        blocks, verdicts, ..
+    } = page;
     let Some(start) = blocks.first().map(|b| b.header.height.0) else {
         return IbdPage::Duplicate;
     };
     let next = next_needed_height(inner);
     if start > next {
-        inner
-            .ibd_buffer
-            .insert(start, IbdBatch { blocks, verdicts });
+        if bad_work {
+            // It would only take the place of a page that can be used.
+            return IbdPage::Duplicate;
+        }
+        let page = IbdBatch {
+            blocks,
+            verdicts,
+            too_easy: false,
+        };
+        inner.ibd_buffer.insert(start, page);
         while inner.ibd_buffer.len() > 8 {
             if let Some(k) = inner.ibd_buffer.keys().next_back().copied() {
                 inner.ibd_buffer.remove(&k);
@@ -2860,6 +2922,7 @@ mod directory_ttl_tests {
 
 /// How long a peer counts in the version census after it was last connected.
 const PEER_AGENT_TTL_SECS: u64 = 30 * 60;
+const MAX_AGENT_CHARS: usize = 64;
 /// How long a dialled-back address stays in the published directory.
 const REACHABLE_TTL_SECS: u64 = 24 * 60 * 60;
 /// How long before a peer that did not answer a dial-back is tried again.
@@ -3367,7 +3430,7 @@ fn handle_peer(
         (g.network, g.chain.genesis_hash)
     };
 
-    let (session_key, peer_height, peer_addr, peer_compact) = match read_msg(&mut reader)? {
+    let (session_key, peer_height, peer_addr, peer_compact, kept) = match read_msg(&mut reader)? {
         PeerMsg::Hello {
             wire,
             network: net,
@@ -3376,8 +3439,12 @@ fn handle_peer(
             height: peer_height,
             agent,
             compact,
+            first_height,
             ..
         } => {
+            // Kept for the census and written to the log: not at any length
+            // a stranger likes.
+            let agent: String = agent.chars().take(MAX_AGENT_CHARS).collect();
             // Inbound never checked this, only outbound did — so the wire
             // version was a suggestion rather than a gate. An old node simply
             // dialled us instead of being dialled, and was served normally.
@@ -3481,7 +3548,6 @@ fn handle_peer(
             let session_key = inbound_key(&peer_label);
             if let Ok(mut g) = state.lock() {
                 g.note_peer_claim(&fork::peer_key(&session_key), peer_height, now_unix());
-                g.session_height.insert(session_key.clone(), peer_height);
             }
 
             let (height, tip, our_port, our_pruned, our_first) = {
@@ -3508,7 +3574,8 @@ fn handle_peer(
                     compact: true,
                 },
             )?;
-            (session_key, peer_height, peer_addr, compact)
+            let kept = fork::KeptBlocks::announced(first_height, peer_height);
+            (session_key, peer_height, peer_addr, compact, kept)
         }
         other => {
             write_msg(
@@ -3562,7 +3629,6 @@ fn handle_peer(
         if let Some(addr) = peer_addr.as_ref() {
             if g.suppressed_peers.contains(addr) {
                 tracing::info!("discarded inbound session from removed peer {addr}");
-                g.session_height.remove(&session_key);
                 return Ok(());
             }
 
@@ -3570,6 +3636,8 @@ fn handle_peer(
                 .insert(session_key.clone(), addr.clone());
         }
 
+        g.session_height.insert(session_key.clone(), peer_height);
+        g.session_kept.insert(session_key.clone(), kept);
         g.sessions
             .insert(session_key.clone(), hello_writer, false, peer_compact)
     };
@@ -3595,6 +3663,7 @@ fn handle_peer(
     if let Ok(mut g) = state.lock() {
         g.sessions.remove(&session_key);
         g.session_height.remove(&session_key);
+        g.session_kept.remove(&session_key);
         g.forget_claim_of(&fork::peer_key(&session_key), now_unix());
         if let Some(addr) = g.inbound_peer_addrs.remove(&session_key) {
             // Connected until now: count it for another TTL from here.
@@ -3834,10 +3903,21 @@ pub(crate) fn mempool_entry_still_ok(chain: &Chain, tx: &Transaction) -> bool {
 
 /// A generous estimate of a block's JSON size on the wire: byte arrays are
 /// written as decimal numbers, about 3.4 characters per byte.
+///
+/// The amount per output covers an ordinary one. Blocks from before the
+/// hardening fork may carry payloads of any length, so those are counted.
 pub(crate) fn approx_wire_bytes(block: &Block) -> usize {
     let b = &block.body;
-    2_048 + b.outputs.len() * 3_400 + b.inputs.len() * 700 + b.kernels.len() * 900
+    let sealed: usize = b
+        .outputs
+        .iter()
+        .map(|o| (o.payload.len() + o.range_proof.len().saturating_sub(ORDINARY_PROOF_BYTES)) * 4)
+        .sum();
+    2_048 + b.outputs.len() * 3_400 + sealed + b.inputs.len() * 700 + b.kernels.len() * 900
 }
+
+/// Size of the range proof of one output.
+const ORDINARY_PROOF_BYTES: usize = 672;
 
 /// Blocks with invalid proof of work a peer may push before it is dropped.
 const MAX_BAD_BLOCKS_PER_PEER: u32 = 8;
@@ -4005,7 +4085,7 @@ fn peer_io_loop(
     // Tip the peer last reported, with its height.
     let mut last_peer_tip: Option<(u64, String)> = None;
     // Messages that came in while a chain comparison was reading the session.
-    let mut deferred: VecDeque<PeerMsg> = VecDeque::new();
+    let mut parked: VecDeque<PeerMsg> = VecDeque::new();
     let mut last_served = None;
     loop {
         if shutdown.is_requested() {
@@ -4023,7 +4103,7 @@ fn peer_io_loop(
         {
             return Ok(());
         }
-        let next_msg = match deferred.pop_front() {
+        let next_msg = match parked.pop_front() {
             Some(m) => Ok(m),
             None => read_msg(reader),
         };
@@ -4120,6 +4200,10 @@ fn peer_io_loop(
             }
 
             PeerMsg::Status { height, tip, .. } => {
+                // Kept for as long as the session lasts.
+                if tip.len() > fork::HASH_HEX_LEN {
+                    return Err(anyhow::anyhow!("peer sent a malformed tip"));
+                }
                 last_peer_height = height;
                 let (want, forked) = {
                     let mut g = state.lock().unwrap();
@@ -4159,12 +4243,12 @@ fn peer_io_loop(
                         state,
                         sess,
                         reader,
-                        &mut deferred,
+                        &mut parked,
                         height,
                         &tip,
                         shutdown,
                         workers,
-                    );
+                    )?;
                 }
                 last_peer_tip = Some((height, tip));
             }
@@ -4345,6 +4429,7 @@ fn peer_io_loop(
                 }
                 let short_response = blocks.len() < MAX_BLOCKS_PER_REQUEST;
                 let page = precheck_ibd_page(state, blocks);
+                let bad_work = page.has_bad_work();
                 let outcome = {
                     let mut g = state.lock().unwrap();
                     let outcome = if g.tip_frozen.load(Ordering::SeqCst) {
@@ -4360,6 +4445,20 @@ fn peer_io_loop(
                     }
                     outcome
                 };
+                // A page may be hashed before we know whether it will ever
+                // connect, so whoever sends made-up work must not go on
+                // doing it. Nor is it a branch that mining should wait for.
+                if bad_work {
+                    bad_blocks += 1;
+                    if bad_blocks >= MAX_BAD_BLOCKS_PER_PEER {
+                        return Err(anyhow::anyhow!(
+                            "peer keeps sending blocks with invalid proof of work"
+                        ));
+                    }
+                    if !matches!(outcome, IbdPage::Applied(_)) {
+                        continue;
+                    }
+                }
                 // Keep pulling. Parallel peers fetch different pages;
                 // out-of-order ones sit in ibd_buffer until the hole fills.
                 let (want, reject) = {
@@ -4407,12 +4506,12 @@ fn peer_io_loop(
                             state,
                             sess,
                             reader,
-                            &mut deferred,
+                            &mut parked,
                             *height,
                             tip,
                             shutdown,
                             workers,
-                        ),
+                        )?,
                         // A comparison needs the tip these blocks lead to,
                         // not the one the peer had before them.
                         _ => sess.send(&PeerMsg::GetStatus)?,

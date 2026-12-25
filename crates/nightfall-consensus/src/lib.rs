@@ -1515,8 +1515,21 @@ impl Chain {
     /// proof of work. A heavier but invalid suffix is `Err`. The live chain
     /// is not touched; [`Self::splice_suffix`] commits a `Some`.
     pub fn finish_suffix(
+        trial: SuffixTrial,
+        suffix: Vec<Block>,
+        now_unix: u64,
+    ) -> Result<Option<SuffixReorg>, ConsensusError> {
+        Self::finish_suffix_prechecked(trial, suffix, &[], now_unix)
+    }
+
+    /// [`Self::finish_suffix`] with proof-of-work verdicts computed ahead of
+    /// time, as in [`Self::try_ingest_blocks_prechecked`]. Same rules, same
+    /// order; a verdict that is missing or for another block is ignored and
+    /// the block is hashed here.
+    pub fn finish_suffix_prechecked(
         mut trial: SuffixTrial,
         suffix: Vec<Block>,
+        verdicts: &[Option<PowVerdict>],
         now_unix: u64,
     ) -> Result<Option<SuffixReorg>, ConsensusError> {
         if suffix.is_empty() {
@@ -1526,8 +1539,11 @@ impl Chain {
         if trial.trial.total_work.saturating_add(declared) <= trial.our_work {
             return Ok(None);
         }
-        for block in suffix {
-            trial.trial.apply_block(block, now_unix)?;
+        for (i, block) in suffix.into_iter().enumerate() {
+            let verdict = verdicts.get(i).and_then(|v| v.as_ref());
+            trial
+                .trial
+                .apply_block_prechecked(block, now_unix, verdict)?;
         }
         if trial.trial.total_work <= trial.our_work {
             return Ok(None);
