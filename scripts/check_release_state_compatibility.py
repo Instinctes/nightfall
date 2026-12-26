@@ -428,6 +428,12 @@ def main():
         "--new", type=Path
     )
     parser.add_argument(
+        "--old-version", default="2.0.2"
+    )
+    parser.add_argument(
+        "--new-version", default="2.0.3"
+    )
+    parser.add_argument(
         "--report", type=Path
     )
     parser.add_argument(
@@ -523,13 +529,13 @@ def main():
         }
 
         require(
-            "2.0.1" in
+            args.old_version in
             evidence["binary_versions"]["old"],
             "Unexpected baseline binary version",
         )
 
         require(
-            "2.0.2" in
+            args.new_version in
             evidence["binary_versions"]["new"],
             "Unexpected candidate binary version",
         )

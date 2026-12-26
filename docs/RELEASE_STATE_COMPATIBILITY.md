@@ -1,7 +1,8 @@
 # Cross-release Devnet state compatibility
 
 This regression exercises persistent state and snapshot
-compatibility between Nightfall 2.0.1 and 2.0.2.
+compatibility between a release and the one before it:
+by default Nightfall 2.0.3 and 2.0.2.
 
 It complements network compatibility testing with a
 standalone and repeatable offline storage scenario.
@@ -9,10 +10,10 @@ standalone and repeatable offline storage scenario.
 ## Coverage
 
 - Existing data-directory upgrade.
-- Snapshot import from 2.0.1 into 2.0.2.
+- Snapshot import from the old into the new version.
 - Devnet activation boundary at height 40.
 - Post-activation chain-state comparison.
-- Snapshot import from 2.0.2 into 2.0.1.
+- Snapshot import from the new into the old version.
 - Repeated version changes.
 - Fresh process reads.
 - Node-reported UTXO root and supply-proof consistency.
@@ -22,13 +23,17 @@ production node behavior or wallet code are changed.
 
 ## Tested revisions
 
-Baseline 2.0.1:
+2.0.1, baseline for 2.0.2:
 
     bb41bf9469b1203e302a10061104780de797cc6b
 
-Candidate 2.0.2:
+2.0.2 candidate:
 
     ed4c323a87aa1e8cabc6891bd82b9606dbb32c80
+
+2.0.2 as released, baseline for 2.0.3:
+
+    a3e8225
 
 Build the nightfalld binary from each revision:
 
@@ -43,10 +48,13 @@ Run the Python harness self-test:
 Run the regression:
 
     python3 scripts/check_release_state_compatibility.py \
-        --old /path/to/nightfalld-2.0.1 \
-        --new /path/to/nightfalld-2.0.2 \
+        --old /path/to/nightfalld-2.0.2 \
+        --new /path/to/nightfalld-2.0.3 \
         --repeats 3 \
         --report evidence.json
+
+The binaries must report these versions. For another pair
+add --old-version and --new-version.
 
 Optional provenance environment variables:
 

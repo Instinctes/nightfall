@@ -352,8 +352,40 @@ pub struct ChainCheck {
     pub public_tip: String,
     pub public_height: u64,
     pub genesis: String,
-    pub same: bool,
+    pub verdict: ChainMatch,
     pub error: Option<String>,
+}
+
+/// How our chain relates to the tip the public seed reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainMatch {
+    /// The seed's tip is our block at that height; we are this far past it.
+    Same { ahead: u64 },
+    /// The seed is higher, so its tip says nothing about our blocks yet.
+    Behind { by: u64 },
+    /// We have a different block at the seed's height.
+    Different,
+}
+
+/// The public tip is a snapshot, and blocks arrive every few seconds. Until
+/// 2.0.2 only the two tips were compared, so being one block apart was shown
+/// as "Different tip" and read as a fork by people whose node was fine.
+/// `ours_there` is our own block hash at the public height.
+pub fn match_public_tip(
+    our_height: u64,
+    public_tip: &str,
+    public_height: u64,
+    ours_there: Option<&str>,
+) -> ChainMatch {
+    match ours_there {
+        Some(hash) if hash.eq_ignore_ascii_case(public_tip) => ChainMatch::Same {
+            ahead: our_height.saturating_sub(public_height),
+        },
+        _ if public_height > our_height => ChainMatch::Behind {
+            by: public_height - our_height,
+        },
+        _ => ChainMatch::Different,
+    }
 }
 
 impl App {
@@ -1083,12 +1115,14 @@ impl App {
         if self.chain_check_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        let our_tip = self
-            .status
-            .as_ref()
-            .map(|s| s.tip.clone())
-            .unwrap_or_default();
-        let our_height = self.tip_height();
+        let state = self.node.as_ref().map(|n| n.shared());
+        // (tip, its height, our block at `at`), read together.
+        let ours = move |at: u64| {
+            let g = state.as_ref()?.lock().ok()?;
+            let height = g.chain.tip_height()?.0;
+            let there = g.chain.hash_at(at).map(|h| h.to_hex());
+            Some((g.chain.tip_hash().to_hex(), height, there))
+        };
         let busy = Arc::clone(&self.chain_check_busy);
         let slot: Arc<Mutex<Option<ChainCheck>>> = Arc::new(Mutex::new(None));
         let out = Arc::clone(&slot);
@@ -1096,24 +1130,26 @@ impl App {
             let result = fetch_public_tip();
             let check = match result {
                 Ok((public_tip, public_height, genesis)) => {
-                    let same = !our_tip.is_empty() && our_tip.eq_ignore_ascii_case(&public_tip);
+                    let (our_tip, our_height, there) = ours(public_height).unwrap_or_default();
+                    let verdict =
+                        match_public_tip(our_height, &public_tip, public_height, there.as_deref());
                     ChainCheck {
                         our_tip,
                         our_height,
                         public_tip,
                         public_height,
                         genesis,
-                        same,
+                        verdict,
                         error: None,
                     }
                 }
                 Err(e) => ChainCheck {
-                    our_tip,
-                    our_height,
+                    our_tip: String::new(),
+                    our_height: 0,
                     public_tip: String::new(),
                     public_height: 0,
                     genesis: String::new(),
-                    same: false,
+                    verdict: ChainMatch::Different,
                     error: Some(e),
                 },
             };
