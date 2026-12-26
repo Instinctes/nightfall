@@ -35,7 +35,8 @@ enough to outrun the rest of the network for a while.
 - After a reconnect, a node hands over the blocks the other side missed. That
   step existed, but a wrong condition kept it from ever running.
 - A node with the heavier branch sends it to a peer it dialled, so a 2.0.3 miner
-  can usually bring along a seed that still runs 2.0.2.
+  can bring along a seed that still runs 2.0.2 while the split is short. Beyond
+  about 30 blocks, both sides need 2.0.3.
 - Synced peers are only sent away when seats run short, not after 30 seconds.
 - A block dated slightly ahead of your clock no longer discards the whole branch
   below it. Until 2.0.2 a slow clock could lock a node out for ten minutes at a
@@ -47,20 +48,43 @@ enough to outrun the rest of the network for a while.
   and stops mining there, because those coins do not exist on the network's
   chain. Until 2.0.2 Core could only show this on its start screen, and a node
   whose own chain was the taller one went on mining without a word. While a
-  built-in seed is on your chain, no other peer can trigger this.
-- On mainnet, a node that no peer has confirmed for 400 blocks pauses mining
-  until one does. It can then still rejoin by itself. `status` shows the
-  count as `unconfirmed_blocks`, and Core warns from 20 blocks on.
+  built-in seed is on your chain, no other peer can trigger this. It ends when
+  your chain changes or when the peer that showed it turns out to be on your
+  side. If that was not a built-in seed, a seed can end it too. Nobody else can.
+- On mainnet, a node pauses mining after 400 blocks that no peer has, if it
+  hears from nobody or has seen blocks of another branch. It can then still
+  rejoin by itself, and goes on as soon as a peer has its blocks. `status` shows
+  the count as `unconfirmed_blocks`, and Core warns from 20 blocks on. The count
+  survives a restart.
+- A split is also settled with a pruned node, as long as neither side has added
+  more than 499 blocks since.
 
 **One peer can no longer hold the others up**
 - A made-up height stopped a miner for as long as honest peers kept sending
   blocks, because every block restarted the ten-minute limit added in 2.0.2.
-  Each peer now has its own limit.
-- A peer that is taller but has less work no longer pauses mining.
+  Now every peer has ten minutes of its own, for heights without blocks and for
+  blocks that do not connect. Repeating your height, showing your tip or
+  reconnecting does not renew them; blocks that extend your chain give back a
+  minute at a time, and so does an hour without waiting. Peers that connected to
+  you and never delivered a block share one such limit.
+- A peer that is taller but has less work no longer pauses mining once the
+  chains have been compared.
 - A slow peer no longer occupies the only slot for switching chains, and new
   blocks on the losing branch no longer make a long switch start over.
-- Pages of blocks that cannot connect are refused before their proof of work is
-  computed.
+- Reading a peer's blocks for a comparison ends after two minutes on a
+  connection somebody opened to you (ten on one of your own), however slowly
+  they arrive. The longer it took, the longer until that peer's next turn.
+- A branch has to pass the size, difficulty and proof-of-work checks before the
+  node copies its state or lets anything wait for it.
+- Pages of blocks that reach your tip but do not connect to it are refused
+  before their proof of work is computed. Pages further ahead are still hashed
+  on arrival; a peer whose blocks keep failing is disconnected.
+
+**Less memory**
+- All branches downloaded for comparison share a limit of 64 MiB, a single one
+  may take 24 MiB, and what else a peer sends meanwhile 1 MiB.
+- Reading a large message took many times its size in memory. Now it takes a
+  few times its size.
 
 **Quieter logs**
 - A seed no longer dials its own name every two seconds.
@@ -82,6 +106,18 @@ branch with more work. If it is deeper, Core shows
 Core use `nightfalld recover-stalled-fork`. Your 24 words, wallet and payments on
 the network's chain stay. Coins mined only on the split-off branch are lost: they
 never existed for anyone else.
+
+## Known limits
+
+- A pruned node keeps 500 blocks. It cannot show how far back a deeper split
+  goes, so the report above needs a peer with the whole chain.
+- A branch that takes more than 24 MiB before it outweighs yours is not adopted
+  by itself. That is some 10,000 ordinary blocks, or about 30 in a row that are
+  completely full.
+- Nodes that connect to you from the same public address are remembered as one
+  peer. If one of them is on an old branch, comparing with the others over their
+  connection can wait up to an hour. From 2.0.3 on they still compare from their
+  side.
 
 ## Upgrading
 
