@@ -32,8 +32,8 @@ BINDIR="/usr/local/bin"
 REPO="https://github.com/Instinctes/nightfall"
 # Bump both together after a reviewed Core release.
 # Refuse a moved or unexpected release tag.
-NIGHTFALL_RELEASE_TAG="v2.0.2"
-NIGHTFALL_RELEASE_SHA="a3e8225a54fbf92262ffb584866b2d5bf20019ff"
+NIGHTFALL_RELEASE_TAG="v2.0.3"
+NIGHTFALL_RELEASE_SHA="242911b4befe960a40c1bca00340c9ec222c1bfa"
 ALLOW_OLDER=0
 EXPECTED_GENESIS="061a052d49607ff8f4b306c75d622ebd230cff4ec3a45a6dffc2f7738d4b20de"
 MINE=0
