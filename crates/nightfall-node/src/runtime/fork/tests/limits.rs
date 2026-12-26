@@ -53,7 +53,9 @@ fn read_past(before: Vec<u8>, limit: Duration) -> (std::io::Result<()>, bool, Ve
     let result = source.settle();
     let usable = !source.broken;
     drop(reader);
-    sess.disconnect();
+    // Close our side, not only shut it down: Linux keeps taking data after a
+    // shutdown until the buffer is full, and the peer would then write for ever.
+    drop(sess);
     peer.join().unwrap();
     (result, usable, parked)
 }
